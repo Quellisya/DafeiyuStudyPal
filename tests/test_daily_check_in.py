@@ -28,8 +28,10 @@ class CheckInBridge:
             self.visible = visible
         return self.status()
 
-    def start_turn(self, turn_id, *, text=None, instruction=None, retry=False):
+    def start_turn(self, turn_id, *, text=None, instruction=None, background=False, retry=False):
         self.status()
+        if background:
+            return BridgeTurn(turn_id, "complete", "skipped", (), None, "我今天陪玩家整理学习计划。")
         self.requests.append((turn_id, text, instruction))
         if turn_id in self.receipts:
             return self.receipts[turn_id]
@@ -65,6 +67,7 @@ class DailyCheckInTest(unittest.TestCase):
         self.root = tk.Tk()
         self.calendar = CalendarWindow(
             self.root, self.bridge, check_in_path=self.path, today=lambda: self.today,
+            work_source_config=self.path.with_name("work-sources.json"),
         )
         self.root.update()
 
