@@ -1,0 +1,162 @@
+from datetime import date, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import monotonic, sleep
+import tkinter as tk
+import unittest
+
+from dafeiyu.calendar import CalendarWindow
+from dafeiyu.lingchat import BridgeLine, BridgeStatus, BridgeTurn, BridgeUnavailable
+
+
+class CheckInBridge:
+    def __init__(self):
+        self.visible = False
+        self.online = True
+        self.requests = []
+        self.receipts = {}
+        self.drop_after_reply = False
+
+    def status(self):
+        if not self.online:
+            raise BridgeUnavailable("未连接 LingChat 桥接版")
+        return BridgeStatus(True, True, self.visible)
+
+    def character(self, *, visible=None, calendar=None):
+        self.status()
+        if visible is not None:
+            self.visible = visible
+        return self.status()
+
+    def start_turn(self, turn_id, *, text=None, instruction=None, retry=False):
+        self.status()
+        self.requests.append((turn_id, text, instruction))
+        if turn_id in self.receipts:
+            return self.receipts[turn_id]
+        if text == "把论文提纲写完了":
+            line = "写完提纲后，哪部分还想补一补？想停的话，今天也可以先打卡到这里。"
+        elif text == "还想补方法部分":
+            line = "方法部分最想先弄清楚什么？"
+        else:
+            line = "今天好呀！今天学了什么？"
+        receipt = BridgeTurn(
+            turn_id, "complete", "complete", (BridgeLine(0, line, "开心", "played"),),
+            None, None,
+        )
+        self.receipts[turn_id] = receipt
+        if self.drop_after_reply:
+            self.online = False
+            self.drop_after_reply = False
+            self.status()
+        return receipt
+
+
+class DailyCheckInTest(unittest.TestCase):
+    def setUp(self):
+        storage = TemporaryDirectory()
+        self.addCleanup(storage.cleanup)
+        self.path = Path(storage.name) / "check-ins.sqlite3"
+        self.today = date(2026, 12, 14)
+        self.bridge = CheckInBridge()
+        self.open_calendar()
+        self.addCleanup(lambda: self.root.destroy())
+
+    def open_calendar(self):
+        self.root = tk.Tk()
+        self.calendar = CalendarWindow(
+            self.root, self.bridge, check_in_path=self.path, today=lambda: self.today,
+        )
+        self.root.update()
+
+    def start_check_in(self):
+        self.calendar.check_in_button.invoke()
+        return self.calendar.check_in_windows[self.today]
+
+    def wait_for(self, condition):
+        deadline = monotonic() + 3
+        while monotonic() < deadline:
+            self.root.update()
+            if condition():
+                return
+            sleep(0.01)
+        self.fail("The check-in did not display the expected result")
+
+    def transcript(self, check_in):
+        return check_in.transcript.get("1.0", "end-1c")
+
+    def test_today_unlocks_at_the_click_and_greets_in_the_role_window(self):
+        self.assertNotIn("14", [cell.cget("text") for cell in self.calendar.days])
+        check_in = self.start_check_in()
+        dates = [cell.cget("text") for cell in self.calendar.days]
+        self.assertIn("14", dates)
+        self.assertNotIn("13", dates)
+        self.assertNotIn("15", dates)
+        self.wait_for(lambda: "今天学了什么？" in self.transcript(check_in))
+        self.assertTrue(self.bridge.visible)
+        self.assertEqual(len(self.bridge.receipts), 1)
+
+        self.assertIs(self.start_check_in(), check_in)
+        self.assertEqual(self.transcript(check_in).count("今天学了什么？"), 1)
+
+    def test_the_role_can_follow_up_and_the_player_chooses_when_to_end(self):
+        check_in = self.start_check_in()
+        self.wait_for(lambda: "今天学了什么？" in self.transcript(check_in))
+
+        check_in.entry.insert(0, "把论文提纲写完了")
+        check_in.send_button.invoke()
+        self.wait_for(lambda: "也可以先打卡到这里" in self.transcript(check_in))
+
+        check_in.entry.insert(0, "还想补方法部分")
+        check_in.send_button.invoke()
+        self.wait_for(lambda: "方法部分最想先弄清楚什么？" in self.transcript(check_in))
+
+        check_in.finish_button.invoke()
+        self.assertIn("已结束打卡", check_in.status.get())
+        self.assertTrue(check_in.send_button.instate(["disabled"]))
+        self.assertIn("把论文提纲写完了", self.transcript(check_in))
+        self.assertIn("还想补方法部分", self.transcript(check_in))
+
+    def test_reopen_offline_then_recover_a_reply_the_bridge_has_already_generated(self):
+        check_in = self.start_check_in()
+        self.wait_for(lambda: "今天学了什么？" in self.transcript(check_in))
+
+        self.bridge.drop_after_reply = True
+        check_in.entry.insert(0, "把论文提纲写完了")
+        check_in.send_button.invoke()
+        self.wait_for(lambda: "未连接" in check_in.status.get())
+        pending = self.bridge.requests[-1]
+
+        self.root.destroy()
+        self.open_calendar()
+        self.assertIn("14", [cell.cget("text") for cell in self.calendar.days])
+        check_in = self.start_check_in()
+        self.wait_for(lambda: "未连接" in check_in.status.get())
+        self.assertIn("今天学了什么？", self.transcript(check_in))
+        self.assertIn("把论文提纲写完了", self.transcript(check_in))
+
+        self.bridge.online = True
+        check_in.send_button.invoke()
+        self.wait_for(lambda: "也可以先打卡到这里" in self.transcript(check_in))
+        self.assertEqual(self.bridge.requests[-1], pending)
+        self.assertEqual(len(self.bridge.receipts), 2)
+        self.assertEqual(self.transcript(check_in).count("把论文提纲写完了"), 1)
+        self.assertEqual(self.transcript(check_in).count("也可以先打卡到这里"), 1)
+
+        self.root.destroy()
+        self.open_calendar()
+        shown_date = next(cell for cell in self.calendar.days if cell.cget("text") == "14")
+        shown_date.invoke()
+        check_in = self.calendar.check_in_windows[self.today]
+        self.assertIn("也可以先打卡到这里", self.transcript(check_in))
+        self.assertEqual(len(self.bridge.requests), 3)
+
+
+    def test_starting_a_new_day_leaves_the_old_check_in_available_for_reading(self):
+        yesterday = self.start_check_in()
+        self.wait_for(lambda: "今天学了什么？" in self.transcript(yesterday))
+
+        self.today += timedelta(days=1)
+        self.start_check_in()
+        self.assertTrue(yesterday.finish_button.instate(["disabled"]))
+        self.assertIn("今天学了什么？", self.transcript(yesterday))
+        self.assertIn("14", [cell.cget("text") for cell in self.calendar.days])

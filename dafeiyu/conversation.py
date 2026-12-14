@@ -21,14 +21,22 @@ def follow_turn(bridge, turn_id, on_update, *, prepare=None, **request):
         on_update(snapshot)
 
 
-class ConversationWindow:
-    def __init__(self, root, bridge):
+def show_role(bridge, bounds):
+    connect = getattr(bridge, "connect", bridge.status)
+    status = connect()
+    if not status.character_visible:
+        bridge.character(visible=True, calendar=bounds)
+
+
+class DialogueWindow:
+    def __init__(self, root, bridge, title):
         self.root = root
         self.bridge = bridge
         self.window = tk.Toplevel(root)
         self.window.withdraw()
-        self.window.title("和大肥鱼聊天")
+        self.window.title(title)
         self.window.protocol("WM_DELETE_WINDOW", self.window.withdraw)
+        self.window.bind("<Destroy>", self.cancel_poll)
         self.window.columnconfigure(0, weight=1)
         self.window.rowconfigure(0, weight=1)
 
@@ -42,25 +50,39 @@ class ConversationWindow:
         ttk.Label(self.window, textvariable=self.status, wraplength=335).grid(
             row=1, column=0, columnspan=2, sticky="w", padx=10, pady=5
         )
-        controls = ttk.Frame(self.window)
-        controls.grid(row=2, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 10))
-        controls.columnconfigure(0, weight=1)
+        self.controls = ttk.Frame(self.window)
+        self.controls.grid(row=2, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 10))
+        self.controls.columnconfigure(0, weight=1)
         self.draft = tk.StringVar(self.window)
-        self.entry = ttk.Entry(controls, textvariable=self.draft)
+        self.entry = ttk.Entry(self.controls, textvariable=self.draft)
         self.entry.grid(row=0, column=0, sticky="ew")
         self.entry.bind("<Return>", lambda _: self.send())
-        self.send_button = ttk.Button(controls, text="发送", command=self.send)
+        self.send_button = ttk.Button(self.controls, text="发送", command=self.send)
         self.send_button.grid(row=0, column=1, padx=(6, 0))
 
         self.results = Queue()
-        self.pending = None
-        self.written_lines = set()
         self.sending = False
+        self.poll_timer = None
 
     def show(self):
         self.window.deiconify()
         self.window.lift()
         self.entry.focus_set()
+
+    def schedule_poll(self):
+        self.poll_timer = self.window.after(30, self.poll)
+
+    def cancel_poll(self, event):
+        if event.widget is self.window and self.poll_timer is not None:
+            self.window.after_cancel(self.poll_timer)
+            self.poll_timer = None
+
+
+class ConversationWindow(DialogueWindow):
+    def __init__(self, root, bridge):
+        super().__init__(root, bridge, "和大肥鱼聊天")
+        self.pending = None
+        self.written_lines = set()
 
     def send(self):
         if self.sending:
@@ -79,29 +101,26 @@ class ConversationWindow:
         self.send_button.state(["disabled"])
         self.status.set("正在等待大肥鱼回复…")
         bounds = window_rect(self.root)
-
-        def prepare():
-            connect = getattr(self.bridge, "connect", self.bridge.status)
-            status = connect()
-            if not status.character_visible:
-                self.bridge.character(visible=True, calendar=bounds)
+        bridge = self.bridge
+        report = self.results.put
 
         def run():
             try:
-                follow_turn(self.bridge, turn_id, self.results.put, prepare=prepare,
+                follow_turn(bridge, turn_id, report, prepare=lambda: show_role(bridge, bounds),
                             text=text, retry=retry)
             except (BridgeUnavailable, BridgeActionError) as error:
-                self.results.put(error)
+                report(error)
 
         Thread(target=run, daemon=True).start()
-        self.window.after(30, self.poll)
+        self.schedule_poll()
 
     def poll(self):
+        self.poll_timer = None
         while self.sending:
             try:
                 result = self.results.get_nowait()
             except Empty:
-                self.window.after(30, self.poll)
+                self.schedule_poll()
                 return
             if isinstance(result, Exception):
                 self.finish(str(result), retry=True)
