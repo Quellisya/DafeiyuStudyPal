@@ -7,14 +7,18 @@ from tkinter import ttk
 
 from .lingchat import BridgeActionError, BridgeUnavailable
 from .windows import window_rect
+from .work_source_settings import WorkSourceSettings
+from .work_sources import WorkSources
 
 
 class CalendarWindow:
     """The floating calendar and its LingChat controls."""
 
-    def __init__(self, root, bridge):
+    def __init__(self, root, bridge, *, work_source_config=None):
         self.root = root
         self.bridge = bridge
+        self.work_sources = WorkSources(work_source_config)
+        self.work_source_settings = None
         self.today = date.today()
         self.month = self.today.replace(day=1)
         self.status = None
@@ -79,6 +83,7 @@ class CalendarWindow:
         self.character_button.pack(side="left")
         self.settings_button = ttk.Button(actions, text="LingChat 设置", command=self.open_settings)
         self.settings_button.pack(side="left", padx=(6, 0))
+        ttk.Button(body, text="工作来源设置", command=self.open_work_source_settings).grid(sticky="w", pady=(6, 0))
         ttk.Label(body, textvariable=self.action_text, wraplength=310).grid(sticky="w", pady=(5, 0))
 
     def render_month(self):
@@ -126,6 +131,13 @@ class CalendarWindow:
             return self.bridge.settings()
 
         self.queue_action("settings", open_settings, "正在打开设置…")
+
+    def open_work_source_settings(self):
+        if self.work_source_settings and self.work_source_settings.winfo_exists():
+            self.work_source_settings.lift()
+            self.work_source_settings.focus_set()
+            return
+        self.work_source_settings = WorkSourceSettings(self.root, self.work_sources, date.today)
 
     def queue_action(self, action, operation, message, bounds=None):
         self.pending_action = (action, operation, bounds)
