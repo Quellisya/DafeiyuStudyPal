@@ -135,8 +135,9 @@ class DiaryTest(unittest.TestCase):
         prior_day = self.today
         self.today += timedelta(days=1)
 
-        self.button(self.root, "和大肥鱼聊天").invoke()
-        chat = self.window("和大肥鱼聊天")
+        check_in = self.answer_check_in("复习了数学")
+        self.button(self.root, "自由聊天").invoke()
+        chat = self.window("和大肥鱼自由聊天")
         next(self.widgets(chat, ttk.Entry)).insert(0, "自由聊天中的秘密话题")
         self.button(chat, "发送").invoke()
         self.wait_for(lambda: "今天学了什么？" in self.text(chat))
@@ -152,7 +153,6 @@ class DiaryTest(unittest.TestCase):
         )
         self.authorize(source)
 
-        check_in = self.answer_check_in("复习了数学")
         self.button(check_in, "结束打卡").invoke()
         diary = self.open_diary(check_in)
         self.wait_for(lambda: "日记已保存" in self.label_text(diary))
