@@ -12,6 +12,7 @@ from dafeiyu.lingchat import BridgeLine, BridgeStatus, BridgeTurn, BridgeUnavail
 class CheckInBridge:
     def __init__(self):
         self.visible = False
+        self.visibility_changes = []
         self.online = True
         self.requests = []
         self.receipts = {}
@@ -26,6 +27,7 @@ class CheckInBridge:
         self.status()
         if visible is not None:
             self.visible = visible
+            self.visibility_changes.append(visible)
         return self.status()
 
     def start_turn(self, turn_id, *, text=None, instruction=None, background=False, retry=False):
@@ -35,14 +37,22 @@ class CheckInBridge:
         self.requests.append((turn_id, text, instruction))
         if turn_id in self.receipts:
             return self.receipts[turn_id]
+        reaction = ()
         if text == "把论文提纲写完了":
             line = "写完提纲后，哪部分还想补一补？想停的话，今天也可以先打卡到这里。"
         elif text == "还想补方法部分":
             line = "方法部分最想先弄清楚什么？"
+        elif "昨天的打卡尚未结束" in (instruction or "") and "还想补方法部分" in instruction:
+            line = "昨天你还想补方法部分，今天有新想法吗？"
+        elif "连续漏打卡一天" in (instruction or ""):
+            line = "昨天是不是忘了打卡呀？今天过得怎么样？"
+        elif "连续漏打卡两天或以上" in (instruction or "") and "恢复平时" in instruction:
+            reaction = (BridgeLine(0, "哼，你这几天都没来。", "生气", "played"),)
+            line = "好啦，回来就好。今天过得怎么样？"
         else:
             line = "今天好呀！今天学了什么？"
         receipt = BridgeTurn(
-            turn_id, "complete", "complete", (BridgeLine(0, line, "开心", "played"),),
+            turn_id, "complete", "complete", (*reaction, BridgeLine(len(reaction), line, "开心", "played")),
             None, None,
         )
         self.receipts[turn_id] = receipt
@@ -153,13 +163,84 @@ class DailyCheckInTest(unittest.TestCase):
         self.assertIn("也可以先打卡到这里", self.transcript(check_in))
         self.assertEqual(len(self.bridge.requests), 3)
 
-
-    def test_starting_a_new_day_leaves_the_old_check_in_available_for_reading(self):
+    def test_crossing_midnight_resumes_an_incomplete_topic_and_preserves_its_record(self):
         yesterday = self.start_check_in()
         self.wait_for(lambda: "今天学了什么？" in self.transcript(yesterday))
+        yesterday.entry.insert(0, "还想补方法部分")
+        yesterday.send_button.invoke()
+        self.wait_for(lambda: "方法部分最想先弄清楚什么？" in self.transcript(yesterday))
 
         self.today += timedelta(days=1)
-        self.start_check_in()
+        today = self.start_check_in()
+        self.wait_for(lambda: "昨天你还想补方法部分，今天有新想法吗？" in self.transcript(today))
+        self.assertNotIn("忘了打卡", self.transcript(today))
+        self.assertEqual(self.bridge.visibility_changes, [True, False, True])
+
+        past_date = next(cell for cell in self.calendar.days if cell.cget("text") == "14")
+        past_date.invoke()
         self.assertTrue(yesterday.finish_button.instate(["disabled"]))
-        self.assertIn("今天学了什么？", self.transcript(yesterday))
+        self.assertIn("这天的打卡尚未结束", yesterday.status.get())
+        self.assertIn("方法部分最想先弄清楚什么？", self.transcript(yesterday))
+
+    def test_one_missed_day_gets_a_reminder_and_starting_resets_the_gap(self):
+        first = self.start_check_in()
+        self.wait_for(lambda: "今天学了什么？" in self.transcript(first))
+        first.finish_button.invoke()
+
+        self.today += timedelta(days=2)
+        reunion = self.start_check_in()
+        self.wait_for(lambda: "昨天是不是忘了打卡呀？" in self.transcript(reunion))
         self.assertIn("14", [cell.cget("text") for cell in self.calendar.days])
+        self.assertNotIn("15", [cell.cget("text") for cell in self.calendar.days])
+
+        self.today += timedelta(days=1)
+        following = self.start_check_in()
+        self.wait_for(lambda: "今天学了什么？" in self.transcript(following))
+        self.assertNotIn("忘了打卡", self.transcript(following))
+
+    def test_two_missed_days_get_one_sulky_reaction_across_retry_and_reopen(self):
+        first = self.start_check_in()
+        self.wait_for(lambda: "今天学了什么？" in self.transcript(first))
+        first.finish_button.invoke()
+
+        self.today += timedelta(days=3)
+        self.bridge.drop_after_reply = True
+        reunion = self.start_check_in()
+        self.wait_for(lambda: "未连接" in reunion.status.get())
+        greeting_request = self.bridge.requests[-1]
+
+        self.root.destroy()
+        self.open_calendar()
+        reunion = self.start_check_in()
+        self.wait_for(lambda: "未连接" in reunion.status.get())
+        self.bridge.online = True
+        reunion.send_button.invoke()
+
+        self.wait_for(lambda: "好啦，回来就好。" in self.transcript(reunion))
+        self.assertEqual(self.bridge.requests[-1], greeting_request)
+        self.assertIn("[生气] 哼，你这几天都没来。", self.transcript(reunion))
+        self.assertIn("[开心] 好啦，回来就好。", self.transcript(reunion))
+
+        reunion.entry.insert(0, "把论文提纲写完了")
+        reunion.send_button.invoke()
+        self.wait_for(lambda: "也可以先打卡到这里" in self.transcript(reunion))
+
+        self.root.destroy()
+        self.open_calendar()
+        reunion = self.start_check_in()
+        self.assertEqual(self.transcript(reunion).count("[生气]"), 1)
+        self.assertTrue(reunion.send_button.instate(["!disabled"]))
+
+    def test_rollover_hides_the_role_until_the_new_check_in(self):
+        first = self.start_check_in()
+        self.wait_for(lambda: "今天学了什么？" in self.transcript(first))
+        self.assertTrue(self.bridge.visible)
+
+        self.today += timedelta(days=1)
+        self.calendar.show_today()
+        self.wait_for(lambda: not self.bridge.visible)
+        self.assertNotIn("15", [cell.cget("text") for cell in self.calendar.days])
+
+        today = self.start_check_in()
+        self.wait_for(lambda: "今天学了什么？" in self.transcript(today))
+        self.assertTrue(self.bridge.visible)
