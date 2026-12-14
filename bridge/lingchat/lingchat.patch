@@ -38,20 +38,38 @@ index 7c53eb3..4833f1b 100644
          let thinking_buf = tokio::sync::Mutex::new(String::new());
  
 diff --git a/src-tauri/src/ai_service/message_system/generator.rs b/src-tauri/src/ai_service/message_system/generator.rs
-index 5d401a6..5fcb4b9 100644
+index 5d401a6..b142216 100644
 --- a/src-tauri/src/ai_service/message_system/generator.rs
 +++ b/src-tauri/src/ai_service/message_system/generator.rs
-@@ -167,6 +167,58 @@ impl MessageGenerator {
+@@ -11,6 +11,7 @@ use std::collections::HashMap;
+ use std::sync::Arc;
+ 
+ use anyhow::{Context, Result};
++use futures_util::StreamExt;
+ use sea_orm::DatabaseConnection;
+ use tauri::{AppHandle, Emitter};
+ use tokio::sync::{Mutex, mpsc};
+@@ -18,7 +19,7 @@ use tokio::sync::{Mutex, mpsc};
+ use crate::ai_service::game_system::game_status::GameStatus;
+ use crate::ai_service::game_system::scene_store::SceneStore;
+ use crate::ai_service::god_agent::GodAgentCore;
+-use crate::ai_service::llm::LlmClient;
++use crate::ai_service::llm::{LlmChunk, LlmClient};
+ use crate::ai_service::message_system::events;
+ use crate::ai_service::message_system::processor::{
+     EmotionSegment, MessageProcessor, UserMessageOutcome,
+@@ -167,6 +168,66 @@ impl MessageGenerator {
          self.execute_pipeline(context, "", None).await
      }
  
 +
-+    /// Reuse the role memory without posting a reply or mutating the session.
++    /// Run a background text task with only the materials supplied by its caller.
 +    pub(crate) async fn bridge_background(&self, instruction: &str) -> Result<String> {
-+        let mut context = self.get_current_context().await?;
-+        anyhow::ensure!(!context.is_empty(), "missing DeepSeek role memory");
-+        context.push(LlmMessage::user(instruction));
-+        let result = self.deps.llm.complete(&context).await?;
++        let messages = [
++            LlmMessage::system("请根据用户提供的内容完成任务。"),
++            LlmMessage::user(instruction),
++        ];
++        let result = self.deps.llm.complete(&messages).await?;
 +        anyhow::ensure!(!result.trim().is_empty(), "empty DeepSeek response");
 +        Ok(result)
 +    }
@@ -70,10 +88,17 @@ index 5d401a6..5fcb4b9 100644
 +            context.push(LlmMessage::user(instruction));
 +        }
 +        let stream = self.deps.llm.complete_stream(&context).await?;
++        // Genai can emit an empty tool-call batch at the end of a normal reply.
++        let stream = stream.filter_map(|chunk| async move {
++            match chunk {
++                Ok(LlmChunk::ToolCalls(calls)) if calls.is_empty() => None,
++                chunk => Some(chunk),
++            }
++        });
 +        let (tx, mut rx) = mpsc::channel::<SentenceItem>(2);
 +        let thinking = Arc::new(Mutex::new(String::new()));
 +        let producer = StreamProducer::new(
-+            stream, tx, self.deps.app.clone(), thinking.clone(), Default::default(),
++            Box::pin(stream), tx, self.deps.app.clone(), thinking.clone(), Default::default(),
 +        );
 +        let sentence_deps = SentenceDeps::from(&self.deps);
 +        let overrides = ReplyOverrides { bridge: true, ..Default::default() };
@@ -100,7 +125,7 @@ index 5d401a6..5fcb4b9 100644
      // ============================================================
      // 子步骤
      // ============================================================
-@@ -660,6 +712,7 @@ impl From<&GeneratorDeps> for SentenceDeps {
+@@ -660,6 +721,7 @@ impl From<&GeneratorDeps> for SentenceDeps {
  /// 生成路径用默认值，不覆盖任何字段。
  #[derive(Default, Clone)]
  pub struct ReplyOverrides {
@@ -108,7 +133,7 @@ index 5d401a6..5fcb4b9 100644
      pub display_name: Option<String>,
      pub display_subtitle: Option<String>,
      pub duration: Option<f64>,
-@@ -684,12 +737,27 @@ pub(crate) async fn consume_sentence(
+@@ -684,12 +746,27 @@ pub(crate) async fn consume_sentence(
  
      // 1. 解析情绪分段
      let mut segments = parse_segments(deps, &sentence);

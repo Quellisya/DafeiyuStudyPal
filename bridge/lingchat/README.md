@@ -57,4 +57,4 @@ Tauri 应用标识是 `com.quellisya.dafeiyu-lingchat`，用于分隔 WebView、
 
 使用同一 `turn_id` 和原请求内容可取回正在处理或已结束的回复。使用 `retry: true` 可重试同一编号下失败的请求。编号支持 1 至 80 个 ASCII 字母、数字、下划线或连字符。生成成功的回复与角色会话在同一数据库事务中保存。关闭桥接版会结束当前演出，重连后可取回已生成文字。
 
-传入 `background: true` 和 `instruction` 可复用角色的模型和会话背景进行文本任务。结果通过 `result` 返回，角色窗和对话历史不变。
+传入 `background: true` 和 `instruction` 可使用该角色配置的模型处理独立文本任务。模型接收通用任务提示和本次提供的 `instruction`。结果仅通过 `result` 返回。
