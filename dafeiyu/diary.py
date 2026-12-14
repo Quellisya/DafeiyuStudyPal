@@ -48,6 +48,7 @@ class Diary:
     instruction: str
     work_status: str
     text: str | None
+    work_grants: tuple[str, ...] | None
 
 
 class DiaryStore:
@@ -58,11 +59,19 @@ class DiaryStore:
 
     @staticmethod
     def _read(db, day):
+        grants_column = "work_grants" if DiaryStore._has_work_grants(db) else "NULL"
         row = db.execute(
-            "SELECT turn_id, instruction, work_status, text FROM diaries WHERE day = ?",
+            f"SELECT turn_id, instruction, work_status, text, {grants_column} FROM diaries WHERE day = ?",
             (day.isoformat(),),
         ).fetchone()
-        return Diary(*row) if row else None
+        if row is None:
+            return None
+        *fields, grants = row
+        return Diary(*fields, tuple(json.loads(grants)) if grants is not None else None)
+
+    @staticmethod
+    def _has_work_grants(db):
+        return any(row[1] == "work_grants" for row in db.execute("PRAGMA table_info(diaries)"))
 
     def get(self, day):
         if not self.path.is_file():
@@ -74,18 +83,23 @@ class DiaryStore:
                 return self._read(db, day)
         return None
 
-    def start(self, day, instruction, work_status):
+    def stage(self, day, instruction, work_status, work_grants, *, replace_id=None):
         with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
             db.execute(
                 "CREATE TABLE IF NOT EXISTS diaries (day TEXT PRIMARY KEY, turn_id TEXT NOT NULL, "
-                "instruction TEXT NOT NULL, work_status TEXT NOT NULL, text TEXT)"
+                "instruction TEXT NOT NULL, work_status TEXT NOT NULL, text TEXT, work_grants TEXT)"
             )
-            inserted = db.execute(
-                "INSERT INTO diaries (day, turn_id, instruction, work_status) VALUES (?, ?, ?, ?) "
-                "ON CONFLICT (day) DO NOTHING",
-                (day.isoformat(), uuid4().hex, instruction, work_status),
-            ).rowcount
-            return self._read(db, day), bool(inserted)
+            if not self._has_work_grants(db):
+                db.execute("ALTER TABLE diaries ADD COLUMN work_grants TEXT")
+            db.execute(
+                "INSERT INTO diaries (day, turn_id, instruction, work_status, work_grants) VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT (day) DO UPDATE SET turn_id = excluded.turn_id, instruction = excluded.instruction, "
+                "work_status = excluded.work_status, work_grants = excluded.work_grants "
+                "WHERE diaries.turn_id = ? AND diaries.text IS NULL",
+                (day.isoformat(), uuid4().hex, instruction, work_status, json.dumps(tuple(work_grants)), replace_id),
+            )
+            return self._read(db, day)
 
     def complete(self, day, turn_id, text):
         with closing(sqlite3.connect(self.path)) as db, db:

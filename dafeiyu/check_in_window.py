@@ -1,4 +1,5 @@
 from queue import Empty
+import sqlite3
 from threading import Thread
 from tkinter import ttk
 
@@ -55,23 +56,26 @@ class CheckInWindow(DialogueWindow):
 
     def finish_check_in(self):
         if self.day == self.today() and self.store.finish(self.day):
+            self.stop_request()
             self.render(self.store.get(self.day))
             self.on_finish(self.day)
 
     def request(self, pending, *, retry):
-        self.sending = True
+        report, closed = self.start_request()
         self.status.set("正在等待大肥鱼回复…")
         self.render(self.store.get(self.day))
         bounds = window_rect(self.root)
         bridge = self.bridge
-        report = self.results.put
 
         def run():
             try:
-                follow_turn(
+                started = follow_turn(
                     bridge, pending.turn_id, report, prepare=lambda: show_role(bridge, bounds),
                     text=pending.text, instruction=pending.instruction, retry=retry,
+                    closed=closed, wait_for_slot=pending.text is None, can_start=lambda: self.day == self.today(),
                 )
+                if not started:
+                    report(None)
             except (BridgeUnavailable, BridgeActionError) as error:
                 report(error)
 
@@ -86,15 +90,25 @@ class CheckInWindow(DialogueWindow):
             except Empty:
                 self.schedule_poll()
                 return
+            if result is None:
+                self.stop_request()
+                self.refresh()
+                return
             if isinstance(result, Exception):
-                self.sending = False
+                self.stop_request()
                 self.status.set(str(result))
                 self.render(self.store.get(self.day))
                 return
 
-            record = self.store.save_snapshot(self.day, result)
+            try:
+                record = self.store.save_snapshot(self.day, result)
+            except sqlite3.Error:
+                self.stop_request()
+                self.status.set("无法保存打卡记录，请重试。")
+                self.render(self.store.get(self.day))
+                return
             if result.finished:
-                self.sending = False
+                self.stop_request()
                 if result.state == "failed":
                     self.status.set(result.error or "大肥鱼未能回复，请重试。")
                 elif result.presentation == "failed":

@@ -1,11 +1,15 @@
 from pathlib import Path
+import sqlite3
 import tkinter as tk
 from tkinter import filedialog, ttk
 
 from .work_sources import summarize
 
 
-_SOURCE_STATUS = {"work_found": "有当天工作", "no_work": "无当天记录", "unavailable": "暂时不可用"}
+_SOURCE_STATUS = {
+    "work_found": "有当天工作", "no_work": "无当天记录",
+    "unavailable": "暂时不可用", "outside_project": "不在当前项目",
+}
 
 
 class WorkSourceSettings(tk.Toplevel):
@@ -15,6 +19,7 @@ class WorkSourceSettings(tk.Toplevel):
         self.local_date = local_date
         self.pending = None
         self.path = tk.StringVar(self)
+        self.project = tk.StringVar(self)
         self.status = tk.StringVar(self)
         self.summary = tk.StringVar(self)
         self.source_notice = tk.StringVar(self)
@@ -32,7 +37,11 @@ class WorkSourceSettings(tk.Toplevel):
         self.columnconfigure(0, weight=1)
         self.rowconfigure(0, weight=1)
         frame.columnconfigure(0, weight=1)
-        ttk.Label(frame, text="Claude 项目中的工作日志或任务文件").grid(row=0, columnspan=2, sticky="w")
+        project_controls = ttk.Frame(frame)
+        project_controls.grid(row=0, columnspan=2, sticky="ew")
+        ttk.Button(project_controls, text="选择 Claude 项目…", command=self.choose_project).pack(anchor="w")
+        ttk.Label(project_controls, textvariable=self.project, wraplength=420).pack(anchor="w", pady=(4, 8))
+        ttk.Label(project_controls, text="项目中的工作日志或任务文件").pack(anchor="w")
         entry = ttk.Entry(frame, textvariable=self.path, width=48)
         entry.grid(row=1, column=0, sticky="ew", pady=(4, 8))
         entry.bind("<Return>", lambda _event: self.preview())
@@ -75,12 +84,27 @@ class WorkSourceSettings(tk.Toplevel):
     def choose(self):
         path = filedialog.askopenfilename(
             parent=self,
+            initialdir=self.project_dir,
             title="选择一个工作来源文件",
             filetypes=[("工作日志或任务文件", "*.md *.txt *.log *.json *.jsonl"), ("所有文件", "*.*")],
         )
         if path:
             self.path.set(path)
             self.preview()
+
+    def choose_project(self):
+        path = filedialog.askdirectory(
+            parent=self, title="选择 Claude 项目目录", initialdir=self.project_dir, mustexist=True,
+        )
+        if not path:
+            return
+        try:
+            self.work_sources.select_project(Path(path))
+        except (OSError, ValueError, sqlite3.Error):
+            self.status.set("无法保存 Claude 项目目录。")
+            return
+        self.path.set("")
+        self.refresh()
 
     def show_preview(self, message):
         self.preview_text.configure(state="normal")
@@ -93,8 +117,8 @@ class WorkSourceSettings(tk.Toplevel):
         day = self.local_date()
         try:
             source, entries = self.work_sources.preview(Path(self.path.get().strip()), day)
-        except (OSError, ValueError):
-            self.status.set("无法预览。请选择可读取的 UTF-8 工作文件（.md、.txt、.log、.json、.jsonl，最大 2 MiB）。")
+        except (OSError, ValueError, sqlite3.Error):
+            self.status.set("无法预览。请选择当前 Claude 项目内可读取的 UTF-8 工作文件（.md、.txt、.log、.json、.jsonl，最大 2 MiB）。")
             return
         self.pending = (source, day)
         self.show_preview("\n".join(entry.text for entry in entries) if entries else "当天没有工作记录。")
@@ -113,7 +137,7 @@ class WorkSourceSettings(tk.Toplevel):
             return
         try:
             self.work_sources.authorize(source)
-        except (OSError, ValueError):
+        except (OSError, ValueError, sqlite3.Error):
             self.status.set("无法保存授权。请确认来源文件与工作来源设置可用。")
             return
         self.path_changed()
@@ -137,8 +161,12 @@ class WorkSourceSettings(tk.Toplevel):
         self.sources = []
         self.source_selected()
         try:
+            self.project_dir = self.work_sources.project()
+            self.project.set(str(self.project_dir) if self.project_dir is not None else "尚未选择 Claude 项目目录")
             statuses = list(self.work_sources.source_statuses(self.local_date()))
-        except (OSError, ValueError):
+        except (OSError, ValueError, sqlite3.Error):
+            self.project_dir = None
+            self.project.set("无法读取 Claude 项目目录")
             self.source_notice.set("无法读取已授权的工作来源设置。")
             return
         for source, status in statuses:
@@ -156,7 +184,7 @@ class WorkSourceSettings(tk.Toplevel):
         source = self.sources[selection[0]]
         try:
             self.work_sources.revoke(source)
-        except (OSError, ValueError):
+        except (OSError, ValueError, sqlite3.Error):
             self.source_notice.set("无法保存工作来源设置。")
             return
         self.refresh()

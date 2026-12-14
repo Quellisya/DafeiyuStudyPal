@@ -1,12 +1,14 @@
+from contextlib import closing
 from datetime import date, timedelta
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 import tkinter as tk
 import unittest
 
 from dafeiyu.calendar import CalendarWindow
-from dafeiyu.lingchat import BridgeLine, BridgeStatus, BridgeTurn, BridgeUnavailable
+from dafeiyu.lingchat import BridgeActionError, BridgeLine, BridgeStatus, BridgeTurn, BridgeUnavailable
 
 
 class CheckInBridge:
@@ -17,6 +19,9 @@ class CheckInBridge:
         self.requests = []
         self.receipts = {}
         self.drop_after_reply = False
+        self.hold_next_reply = False
+        self.held = None
+        self.busy_requests = []
 
     def status(self):
         if not self.online:
@@ -34,6 +39,9 @@ class CheckInBridge:
         self.status()
         if background:
             return BridgeTurn(turn_id, "complete", "skipped", (), None, "我今天陪玩家整理学习计划。")
+        if self.held is not None and self.held.turn_id != turn_id:
+            self.busy_requests.append(turn_id)
+            raise BridgeActionError("大肥鱼正在处理另一条消息", code="busy")
         self.requests.append((turn_id, text, instruction))
         if turn_id in self.receipts:
             return self.receipts[turn_id]
@@ -56,11 +64,23 @@ class CheckInBridge:
             None, None,
         )
         self.receipts[turn_id] = receipt
+        if self.hold_next_reply:
+            self.hold_next_reply = False
+            self.held = receipt
+            return BridgeTurn(turn_id, "running", "pending", (), None, None)
         if self.drop_after_reply:
             self.online = False
             self.drop_after_reply = False
             self.status()
         return receipt
+
+    def turn(self, turn_id, *, after=-1):
+        self.status()
+        if self.held is not None and self.held.turn_id == turn_id:
+            return BridgeTurn(turn_id, "running", "pending", (), None, None)
+        if turn_id not in self.receipts:
+            raise BridgeActionError("找不到这次对话。", code="unknown_turn")
+        return self.receipts[turn_id]
 
 
 class DailyCheckInTest(unittest.TestCase):
@@ -244,3 +264,44 @@ class DailyCheckInTest(unittest.TestCase):
         today = self.start_check_in()
         self.wait_for(lambda: "今天学了什么？" in self.transcript(today))
         self.assertTrue(self.bridge.visible)
+
+    def test_new_greeting_waits_for_the_previous_days_in_flight_reply(self):
+        previous = self.start_check_in()
+        self.wait_for(lambda: "今天学了什么？" in self.transcript(previous))
+        self.bridge.hold_next_reply = True
+        previous.entry.insert(0, "还想补方法部分")
+        previous.send_button.invoke()
+        self.wait_for(lambda: self.bridge.held is not None)
+
+        self.today += timedelta(days=1)
+        today = self.start_check_in()
+        self.wait_for(lambda: bool(self.bridge.busy_requests))
+        self.bridge.held = None
+        self.wait_for(lambda: "昨天你还想补方法部分，今天有新想法吗？" in self.transcript(today))
+        self.wait_for(lambda: "方法部分最想先弄清楚什么？" in self.transcript(previous))
+        self.assertTrue(previous.send_button.instate(["disabled"]))
+        self.assertEqual(set(self.bridge.busy_requests), {self.bridge.requests[-1][0]})
+        self.assertEqual(self.bridge.visibility_changes, [True, False, True])
+
+    def test_failed_local_save_allows_the_same_answer_to_be_recovered(self):
+        check_in = self.start_check_in()
+        self.wait_for(lambda: "今天学了什么？" in self.transcript(check_in))
+        self.bridge.hold_next_reply = True
+        check_in.entry.insert(0, "把论文提纲写完了")
+        check_in.send_button.invoke()
+        self.wait_for(lambda: self.bridge.held is not None)
+        turn_id = self.bridge.held.turn_id
+
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("CREATE TRIGGER fail_save BEFORE UPDATE ON check_ins "
+                       "BEGIN SELECT RAISE(FAIL, 'temporary write failure'); END")
+            self.bridge.held = None
+            self.wait_for(lambda: "无法保存打卡记录" in check_in.status.get())
+            self.assertTrue(check_in.send_button.instate(["!disabled"]))
+            self.assertIn("把论文提纲写完了", self.transcript(check_in))
+            db.execute("DROP TRIGGER fail_save")
+
+        check_in.send_button.invoke()
+        self.wait_for(lambda: "也可以先打卡到这里" in self.transcript(check_in))
+        self.assertEqual(self.bridge.requests[-1][0], turn_id)
+        self.assertEqual(self.transcript(check_in).count("把论文提纲写完了"), 1)

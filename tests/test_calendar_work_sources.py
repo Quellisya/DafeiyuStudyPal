@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 import tkinter as tk
 from tkinter import ttk
 import unittest
+from unittest.mock import patch
 
 from dafeiyu.calendar import CalendarWindow
 from dafeiyu.lingchat import BridgeUnavailable
@@ -133,6 +134,28 @@ class WorkSourceSettingsTest(unittest.TestCase):
         self.find(settings, ttk.Button, "刷新今天").invoke()
         self.assertIn("暂时不可用", approved.get(0))
         self.assertEqual(window.work_sources.day_summary(self.today).status, "unavailable")
+
+    def test_selecting_a_claude_project_limits_file_preview_and_authorization(self):
+        CalendarWindow(self.root, OfflineBridge(), work_source_config=self.config)
+        project = self.project / "selected-claude-project"
+        project.mkdir()
+        inside = project / "work.md"
+        inside.write_text(f"# {self.today}\n- 更新选定项目\n", encoding="utf-8")
+        outside = self.project / "other-work.md"
+        outside.write_text(f"# {self.today}\n- 更新其它项目\n", encoding="utf-8")
+
+        settings = self.open_settings()
+        with patch("dafeiyu.work_source_settings.filedialog.askdirectory", return_value=str(project)):
+            self.find(settings, ttk.Button, "选择 Claude 项目…").invoke()
+        self.assertEqual(self.preview(settings, outside), "")
+        self.assertTrue(self.find(settings, ttk.Button, "授权此来源").instate(["disabled"]))
+        self.assertIn("更新选定项目", self.preview(settings, inside))
+        self.find(settings, ttk.Button, "授权此来源").invoke()
+
+        settings.destroy()
+        settings = self.open_settings()
+        self.assertEqual(self.preview(settings, outside), "")
+        self.assertIn(str(inside), self.find(settings, tk.Listbox).get(0))
 
 
 if __name__ == "__main__":

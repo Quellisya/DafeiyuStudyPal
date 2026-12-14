@@ -198,13 +198,19 @@ async fn run_turn(app: AppHandle, mut turn: Turn) {
             let completed = tokio::time::timeout(Duration::from_secs(240), async {
                 loop {
                     let notified = turns.settled.notified();
-                    if !turns.active.lock().await.as_ref().is_some_and(Turn::in_progress) { break; }
+                    if !turns.active.lock().await.as_ref().is_some_and(|active| {
+                        active.request.turn_id == turn.request.turn_id && active.in_progress()
+                    }) {
+                        break;
+                    }
                     notified.await;
                 }
             }).await;
             if completed.is_err() {
                 let mut active = turns.active.lock().await;
-                if let Some(turn) = active.as_mut().filter(|turn| turn.presentation == "pending") {
+                if let Some(turn) = active.as_mut().filter(|active| {
+                    active.request.turn_id == turn.request.turn_id && active.presentation == "pending"
+                }) {
                     turn.presentation = "failed".into();
                     if let Err(error) = persist(&state.db, turn).await { tracing::error!("{error:#}"); }
                     let _ = app.emit(event_names::STATUS_RESET, json!({"status": "input"}));
@@ -300,4 +306,3 @@ pub async fn bridge_line_state(app: AppHandle, turn_id: String, index: usize, st
         _ => {}
     }
 }
-

@@ -47,7 +47,7 @@ class CalendarWindow:
         self.rollover_hide_pending = False
         self.check_in_after_rollover = None
 
-        root.title("大肥鱼也要学习？")
+        root.title("大肥鱼也要去学习？")
         root.attributes("-topmost", True)
         root.resizable(False, False)
         self.build()

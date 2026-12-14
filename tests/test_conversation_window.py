@@ -1,4 +1,6 @@
+from contextlib import closing
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 import tkinter as tk
@@ -70,6 +72,32 @@ class ConversationWindowTest(unittest.TestCase):
         chat.send_button.invoke()
         self.wait_for(root, lambda: "部分台词无配音" in chat.status.get())
         self.assertEqual(chat.transcript.get("1.0", "end").count("还在吗？"), 1)
+
+    def test_failed_local_save_allows_the_same_chat_message_to_be_recovered(self):
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+        bridge = ControlledBridge()
+        storage = TemporaryDirectory()
+        self.addCleanup(storage.cleanup)
+        path = Path(storage.name) / "check-ins.sqlite3"
+        calendar = CalendarWindow(root, bridge, check_in_path=path)
+        calendar.check_in_button.invoke()
+        calendar.chat_button.invoke()
+        chat = calendar.conversation
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("CREATE TRIGGER fail_save BEFORE UPDATE ON free_chat_turns "
+                       "BEGIN SELECT RAISE(FAIL, 'temporary write failure'); END")
+            chat.draft.set("你好，大肥鱼")
+            chat.send_button.invoke()
+            self.wait_for(root, lambda: "无法保存聊天记录" in chat.status.get())
+            self.assertTrue(chat.send_button.instate(["!disabled"]))
+            turn_id = bridge.turn_id
+            db.execute("DROP TRIGGER fail_save")
+
+        chat.send_button.invoke()
+        self.wait_for(root, lambda: "部分台词无配音" in chat.status.get())
+        self.assertEqual(bridge.turn_id, turn_id)
+        self.assertEqual(chat.transcript.get("1.0", "end").count("你好，大肥鱼"), 1)
 
     def wait_for(self, root, condition):
         deadline = monotonic() + 3

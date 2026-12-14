@@ -7,7 +7,7 @@ from tkinter import ttk
 import unittest
 
 from dafeiyu.calendar import CalendarWindow
-from dafeiyu.lingchat import BridgeLine, BridgeStatus, BridgeTurn, BridgeUnavailable
+from dafeiyu.lingchat import BridgeActionError, BridgeLine, BridgeStatus, BridgeTurn, BridgeUnavailable
 
 
 class DiaryBridge:
@@ -15,6 +15,7 @@ class DiaryBridge:
         self.diary_requests = []
         self.diary_receipts = {}
         self.drop_after_diary = False
+        self.drop_before_diary = False
         self.online = True
 
     def status(self):
@@ -29,6 +30,10 @@ class DiaryBridge:
         self.status()
         if background and "第一人称日记" in instruction:
             self.diary_requests.append((turn_id, text, instruction, retry))
+            if self.drop_before_diary:
+                self.drop_before_diary = False
+                self.online = False
+                self.status()
             receipt = self.diary_receipts.setdefault(
                 turn_id, BridgeTurn(turn_id, "complete", "skipped", (), None, "我今天陪玩家复习了数学。"),
             )
@@ -39,6 +44,12 @@ class DiaryBridge:
             return receipt
         line = BridgeLine(0, "今天学了什么？", "开心", "played")
         return BridgeTurn(turn_id, "complete", "complete", (line,), None, None)
+
+    def turn(self, turn_id):
+        self.status()
+        if turn_id not in self.diary_receipts:
+            raise BridgeActionError("找不到这次对话。", code="unknown_turn")
+        return self.diary_receipts[turn_id]
 
 
 class DiaryTest(unittest.TestCase):
@@ -111,6 +122,17 @@ class DiaryTest(unittest.TestCase):
     def open_diary(self, check_in):
         self.button(check_in, "大肥鱼的日记").invoke()
         return self.window("大肥鱼的日记")
+
+    def revoke_only_source(self):
+        self.button(self.root, "工作来源设置").invoke()
+        settings = self.window("工作来源设置")
+        self.root.update()
+        sources = next(self.widgets(settings, tk.Listbox))
+        sources.selection_set(0)
+        sources.event_generate("<<ListboxSelect>>")
+        self.button(settings, "撤销所选授权").invoke()
+        self.assertEqual(sources.size(), 0)
+        settings.destroy()
 
     def test_ending_check_in_automatically_creates_one_diary_available_from_the_date(self):
         check_in = self.answer_check_in("复习了数学")
@@ -223,7 +245,7 @@ class DiaryTest(unittest.TestCase):
         self.button(diary, "重试写日记").invoke()
         self.button(diary, "重试写日记").invoke()
         self.wait_for(lambda: self.text(diary) == "我今天陪玩家复习了数学。")
-        self.assertEqual(self.bridge.diary_requests, [first, (*first[:3], True)])
+        self.assertEqual(self.bridge.diary_requests, [first])
         self.assertEqual(len(self.bridge.diary_receipts), 1)
 
         self.root.destroy()
@@ -232,7 +254,64 @@ class DiaryTest(unittest.TestCase):
         diary = self.open_diary(self.window(f"{day:%Y 年 %m 月 %d 日}打卡"))
         self.assertEqual(self.text(diary), "我今天陪玩家复习了数学。")
         self.assertTrue(self.button(diary, "重试写日记").instate(["disabled"]))
+        self.assertEqual(len(self.bridge.diary_requests), 1)
+
+    def test_revoked_inputs_are_replaced_before_retrying_an_unreceived_diary(self):
+        source = self.storage / "selected-work.md"
+        source.write_text(f"# {self.today}\n- 修复日历布局\n", encoding="utf-8")
+        self.authorize(source)
+        check_in = self.answer_check_in("复习了数学")
+        self.bridge.drop_before_diary = True
+        self.button(check_in, "结束打卡").invoke()
+        diary = self.open_diary(check_in)
+        self.wait_for(lambda: "未连接" in self.label_text(diary))
+        original = self.bridge.diary_requests[0]
+        self.assertIn("日历布局", original[2])
+
+        self.revoke_only_source()
+        self.bridge.online = True
+        self.button(diary, "重试写日记").invoke()
+        self.wait_for(lambda: bool(self.text(diary)))
+
         self.assertEqual(len(self.bridge.diary_requests), 2)
+        replacement = self.bridge.diary_requests[1]
+        self.assertNotEqual(replacement[0], original[0])
+        self.assertIn("尚未授权工作来源", self.label_text(diary))
+        self.assertNotIn("日历布局", replacement[2])
+        self.assertIn("复习了数学", replacement[2])
+
+    def test_recovering_a_received_diary_after_revocation_requires_no_new_post(self):
+        source = self.storage / "selected-work.md"
+        source.write_text(f"# {self.today}\n- 修复日历布局\n", encoding="utf-8")
+        self.authorize(source)
+        check_in = self.answer_check_in("复习了数学")
+        self.bridge.drop_after_diary = True
+        self.button(check_in, "结束打卡").invoke()
+        diary = self.open_diary(check_in)
+        self.wait_for(lambda: "未连接" in self.label_text(diary))
+
+        self.revoke_only_source()
+        self.bridge.online = True
+        self.button(diary, "重试写日记").invoke()
+        self.wait_for(lambda: bool(self.text(diary)))
+        self.assertEqual(len(self.bridge.diary_requests), 1)
+
+    def test_editing_an_authorized_file_preserves_an_unreceived_diary_request(self):
+        source = self.storage / "selected-work.md"
+        source.write_text(f"# {self.today}\n- 修复日历布局\n", encoding="utf-8")
+        self.authorize(source)
+        check_in = self.answer_check_in("复习了数学")
+        self.bridge.drop_before_diary = True
+        self.button(check_in, "结束打卡").invoke()
+        diary = self.open_diary(check_in)
+        self.wait_for(lambda: "未连接" in self.label_text(diary))
+
+        source.write_text(f"# {self.today}\n- 完成改过的计划\n", encoding="utf-8")
+        self.bridge.online = True
+        self.button(diary, "重试写日记").invoke()
+        self.wait_for(lambda: bool(self.text(diary)))
+        self.assertEqual(len(self.bridge.diary_requests), 2)
+        self.assertEqual(self.bridge.diary_requests[0][:3], self.bridge.diary_requests[1][:3])
 
 
 if __name__ == "__main__":

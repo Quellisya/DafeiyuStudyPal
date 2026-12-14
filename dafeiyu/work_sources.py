@@ -1,10 +1,13 @@
 import json
 import os
 import re
-from dataclasses import dataclass
+import sqlite3
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 
 _SOURCE_FORMATS = {".md", ".txt", ".log", ".json", ".jsonl"}
@@ -38,47 +41,23 @@ class WorkEntry:
     topic: str
 
 
-class WorkSources:
-    def __init__(self, config=None):
-        data_dir = Path(os.environ.get("LOCALAPPDATA") or Path.home())
-        self.config = Path(config) if config is not None else data_dir / "DafeiyuStudyPal" / "work-sources.json"
+@dataclass(frozen=True)
+class WorkAuthorization:
+    project: Path | None
+    grants: dict[Path, str]
+    unavailable: bool = False
 
-    def preview(self, path, day):
-        if not path.is_absolute() or path.suffix.lower() not in _SOURCE_FORMATS:
-            raise ValueError("请选择一个工作日志文件（.md、.txt、.log、.json、.jsonl）。")
-        source = path.resolve(strict=True)
-        return source, _entries(source, day)
-
-    def approved(self):
-        try:
-            raw = json.loads(self.config.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return []
-        if not isinstance(raw, list) or not all(isinstance(item, str) and Path(item).is_absolute() for item in raw):
-            raise ValueError("无法读取工作来源设置。")
-        return list(dict.fromkeys(Path(item) for item in raw))
-
-    def authorize(self, source):
-        _check_source(source)
-        approved = self.approved()
-        if source not in approved:
-            self._save([*approved, source])
-
-    def revoke(self, source):
-        approved = self.approved()
-        if source in approved:
-            self._save([path for path in approved if path != source])
-
-    def source_statuses(self, day):
-        for source in self.approved():
-            entries = _read_approved(source, day)
-            yield source, summarize(entries or (), unavailable=int(entries is None)).status
+    @property
+    def active(self):
+        return {
+            path: grant for path, grant in self.grants.items()
+            if self.project is None or path.is_relative_to(self.project)
+        }
 
     def day_summary(self, day):
-        try:
-            sources = self.approved()
-        except (OSError, ValueError):
+        if self.unavailable:
             return WorkDaySummary("unavailable")
+        sources = self.active
         if not sources:
             return WorkDaySummary("not_configured")
         entries = []
@@ -91,17 +70,122 @@ class WorkSources:
                 entries.extend(day_entries)
         return summarize(entries, unavailable)
 
-    def _save(self, paths):
+
+class WorkSources:
+    def __init__(self, config=None):
+        data_dir = Path(os.environ.get("LOCALAPPDATA") or Path.home())
+        self.config = Path(config) if config is not None else data_dir / "DafeiyuStudyPal" / "work-sources.json"
+
+    def preview(self, path, day):
+        if not path.is_absolute() or path.suffix.lower() not in _SOURCE_FORMATS:
+            raise ValueError("请选择一个工作日志文件（.md、.txt、.log、.json、.jsonl）。")
+        source = path.resolve(strict=True)
+        with self.locked():
+            self._check_project(source, self._settings().project)
+            return source, _entries(source, day)
+
+    def project(self):
+        with self.locked():
+            return self._settings().project
+
+    def select_project(self, path):
+        project = path.resolve(strict=True)
+        if not path.is_absolute() or not project.is_dir():
+            raise ValueError("请选择 Claude 项目目录。")
+        with self.locked():
+            self._save(replace(self._settings(), project=project))
+
+    @contextmanager
+    def locked(self):
+        # A separate database keeps the interprocess lock stable across JSON replacements.
         self.config.parent.mkdir(parents=True, exist_ok=True)
+        lock = self.config.with_name(f"{self.config.name}.lock")
+        with closing(sqlite3.connect(lock)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            yield
+
+    def _settings(self):
+        try:
+            raw = json.loads(self.config.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return WorkAuthorization(None, {})
+        if isinstance(raw, list) and all(_absolute_path(item) for item in raw):
+            return WorkAuthorization(None, {
+                Path(item): uuid5(NAMESPACE_URL, Path(item).as_uri()).hex for item in raw
+            })
+        if not isinstance(raw, dict) or raw.get("version") != 1:
+            raise ValueError("无法读取工作来源设置。")
+        project = raw.get("project")
+        grants = raw.get("grants")
+        if (project is not None and not _absolute_path(project)) or not isinstance(grants, dict) or not all(
+            _absolute_path(path) and isinstance(grant, str) and grant for path, grant in grants.items()
+        ):
+            raise ValueError("无法读取工作来源设置。")
+        return WorkAuthorization(Path(project) if project else None, {Path(path): grant for path, grant in grants.items()})
+
+    @staticmethod
+    def _check_project(source, project):
+        if project is not None and not source.is_relative_to(project):
+            raise ValueError("请选择当前 Claude 项目目录内的工作文件。")
+
+    def authorization(self):
+        try:
+            return self._settings()
+        except (OSError, ValueError):
+            return WorkAuthorization(None, {}, unavailable=True)
+
+    def authorize(self, source):
+        with self.locked():
+            settings = self._settings()
+            self._check_project(source, settings.project)
+            _check_source(source)
+            if source not in settings.grants:
+                project = source.parent if not settings.grants and settings.project is None else settings.project
+                self._save(WorkAuthorization(project, {**settings.grants, source: uuid4().hex}))
+
+    def revoke(self, source):
+        with self.locked():
+            settings = self._settings()
+            if source in settings.grants:
+                del settings.grants[source]
+                self._save(settings)
+
+    def source_statuses(self, day):
+        with self.locked():
+            settings = self._settings()
+            active = settings.active
+            for source in settings.grants:
+                if source not in active:
+                    yield source, "outside_project"
+                    continue
+                entries = _read_approved(source, day)
+                yield source, summarize(entries or (), unavailable=int(entries is None)).status
+
+    def day_summary(self, day):
+        try:
+            with self.locked():
+                return self.authorization().day_summary(day)
+        except (OSError, sqlite3.Error):
+            return WorkDaySummary("unavailable")
+
+    def _save(self, settings):
         pending = None
         try:
             with NamedTemporaryFile(dir=self.config.parent, mode="w", encoding="utf-8", delete=False) as output:
                 pending = Path(output.name)
-                json.dump([str(path) for path in paths], output, ensure_ascii=False)
+                json.dump({
+                    "version": 1,
+                    "project": str(settings.project) if settings.project else None,
+                    "grants": {str(path): grant for path, grant in settings.grants.items()},
+                }, output, ensure_ascii=False)
             pending.replace(self.config)
         finally:
             if pending is not None:
                 pending.unlink(missing_ok=True)
+
+
+def _absolute_path(value):
+    return isinstance(value, str) and Path(value).is_absolute()
 
 
 def _check_source(source):
