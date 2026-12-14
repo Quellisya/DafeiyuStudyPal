@@ -8,6 +8,8 @@ from tkinter import ttk
 from .check_in_window import CheckInWindow
 from .check_ins import CheckInStore
 from .conversation import ConversationWindow
+from .diary import DiaryStore
+from .diary_window import DiaryWindow
 from .lingchat import BridgeActionError, BridgeUnavailable
 from .windows import window_rect
 from .work_source_settings import WorkSourceSettings
@@ -25,6 +27,8 @@ class CalendarWindow:
         self.local_today = today
         self.check_ins = CheckInStore(check_in_path)
         self.check_in_windows = {}
+        self.diaries = DiaryStore(self.check_ins.path)
+        self.diary_windows = {}
         self.today = self.local_today()
         self.month = self.today.replace(day=1)
         self.status = None
@@ -124,10 +128,22 @@ class CalendarWindow:
             self.check_in_windows[day] = CheckInWindow(
                 self.root, self.bridge, self.check_ins, day, self.local_today, self.check_in_finished,
             )
+            ttk.Button(
+                self.check_in_windows[day].window, text="大肥鱼的日记",
+                command=lambda: self.diary_window(day).show(),
+            ).grid(row=3, column=0, sticky="w", padx=10, pady=(0, 10))
         self.check_in_windows[day].show(retry=not is_new)
+
+    def diary_window(self, day):
+        if day not in self.diary_windows:
+            self.diary_windows[day] = DiaryWindow(
+                self.root, day, self.bridge, self.check_ins, self.work_sources, self.diaries,
+            )
+        return self.diary_windows[day]
 
     def check_in_finished(self, day):
         self.render_month()
+        self.diary_window(day).generate()
 
     def render_month(self):
         self.month_text.set(f"{self.month:%Y 年 %m 月}")
