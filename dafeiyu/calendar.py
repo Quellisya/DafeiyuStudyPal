@@ -1,5 +1,6 @@
 import calendar
 from datetime import date, timedelta
+import json
 from queue import Empty, Queue
 import threading
 import tkinter as tk
@@ -38,6 +39,8 @@ class CalendarWindow:
         self.pending_action = None
         self.pending_dock = None
         self.last_dock = None
+        self.rollover_hide_pending = False
+        self.check_in_after_rollover = None
 
         root.title("大肥鱼也要学习？")
         root.attributes("-topmost", True)
@@ -107,10 +110,36 @@ class CalendarWindow:
         self.open_check_in(self.today)
 
     def check_in_greeting(self, day):
-        return (
+        greeting = (
             f"今天是 {day.isoformat()}，玩家刚点击今日打卡。"
-            "请以大肥鱼的口吻热情问候，并自然地问一个关于今天生活或学习的开放问题。"
+            "请以大肥鱼的口吻问候，并自然地问一个关于今天生活或学习的开放问题。"
         )
+
+        history = self.check_ins.before(day)
+        if not history:
+            return greeting
+        previous = history[0]
+        missed_days = (day - previous.day).days - 1
+        if missed_days == 1:
+            return greeting + "玩家连续漏打卡一天。先关心地问昨天是不是忘了打卡，再聊今天。不要责备。"
+        if missed_days >= 2:
+            return greeting + (
+                "玩家连续漏打卡两天或以上。只在开场用一次角色已有的、适合闹别扭的表情，"
+                "带点小别扭地表达想念。说几句后在这次问候里恢复平时的语气和表情，再问起今天。"
+            )
+        if not previous.finished:
+            greeting += "昨天的打卡尚未结束。先自然接续昨天的话题，再聊今天。"
+            last_line = next(
+                (turn.lines[-1].text for turn in reversed(previous.turns) if turn.lines), "",
+            )
+            answers = previous.answers
+            if last_line or answers:
+                topic = {
+                    "大肥鱼上次说": last_line[:1000],
+                    "玩家上次回答": answers[-1].answer[:2000] if answers else "",
+                }
+                greeting += "下面的对话只用于找回话题：" + json.dumps(topic, ensure_ascii=False)
+        return greeting
 
     def open_check_in(self, day):
         record = self.check_ins.get(day)
@@ -124,7 +153,12 @@ class CalendarWindow:
             self.check_in_windows[day] = CheckInWindow(
                 self.root, self.bridge, self.check_ins, day, self.local_today, self.check_in_finished,
             )
-        self.check_in_windows[day].show(retry=not is_new)
+        check_in = self.check_in_windows[day]
+        # Let the old role close before the new greeting opens it again.
+        if day == self.today and self.rollover_hide_pending:
+            self.check_in_after_rollover = (check_in, not is_new)
+        else:
+            check_in.show(retry=not is_new)
 
     def check_in_finished(self, day):
         self.render_month()
@@ -168,6 +202,8 @@ class CalendarWindow:
         if changed or show_current_month:
             self.render_month()
         if changed:
+            if self.check_ins.get(current) is None:
+                self.rollover_hide_pending = True
             for check_in in self.check_in_windows.values():
                 check_in.refresh()
 
@@ -257,7 +293,16 @@ class CalendarWindow:
             else:
                 self.action_text.set(str(error))
             self.render_connection()
+            if action == "rollover":
+                self.rollover_hide_pending = False
+                if self.check_in_after_rollover is not None:
+                    check_in, retry = self.check_in_after_rollover
+                    self.check_in_after_rollover = None
+                    if check_in.day == self.local_today():
+                        check_in.show(retry=retry)
 
+        if self.rollover_hide_pending:
+            self.submit("rollover", lambda: self.bridge.character(visible=False))
         self.start_pending_action()
         bounds = self.pending_dock
         if self.status and self.status.character_visible and bounds and bounds != self.last_dock:
