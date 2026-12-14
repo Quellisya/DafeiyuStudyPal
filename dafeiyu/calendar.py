@@ -5,6 +5,8 @@ import threading
 import tkinter as tk
 from tkinter import ttk
 
+from .check_in_window import CheckInWindow
+from .check_ins import CheckInStore
 from .conversation import ConversationWindow
 from .lingchat import BridgeActionError, BridgeUnavailable
 from .windows import window_rect
@@ -15,12 +17,15 @@ from .work_sources import WorkSources
 class CalendarWindow:
     """The floating calendar and its LingChat controls."""
 
-    def __init__(self, root, bridge, *, work_source_config=None):
+    def __init__(self, root, bridge, *, work_source_config=None, check_in_path=None, today=date.today):
         self.root = root
         self.bridge = bridge
         self.work_sources = WorkSources(work_source_config)
         self.work_source_settings = None
-        self.today = date.today()
+        self.local_today = today
+        self.check_ins = CheckInStore(check_in_path)
+        self.check_in_windows = {}
+        self.today = self.local_today()
         self.month = self.today.replace(day=1)
         self.status = None
         self.conversation = None
@@ -73,7 +78,7 @@ class CalendarWindow:
             grid.columnconfigure(column, weight=1, uniform="days")
             ttk.Label(grid, text=weekday, anchor="center").grid(row=0, column=column, sticky="ew")
         for index in range(42):
-            day = ttk.Label(grid, width=5, anchor="center", padding=(0, 5))
+            day = ttk.Button(grid, width=4)
             day.grid(row=index // 7 + 1, column=index % 7, sticky="ew")
             self.days.append(day)
 
@@ -87,6 +92,8 @@ class CalendarWindow:
         self.settings_button.pack(side="left", padx=(6, 0))
         ttk.Button(body, text="工作来源设置", command=self.open_work_source_settings).grid(sticky="w", pady=(6, 0))
         ttk.Label(body, textvariable=self.action_text, wraplength=310).grid(sticky="w", pady=(5, 0))
+        self.check_in_button = ttk.Button(body, text="今日打卡", command=self.open_today_check_in)
+        self.check_in_button.grid(sticky="w", pady=(4, 0))
         self.chat_button = ttk.Button(body, text="和大肥鱼聊天", command=self.open_conversation)
         self.chat_button.grid(sticky="w", pady=(4, 0))
 
@@ -95,14 +102,48 @@ class CalendarWindow:
             self.conversation = ConversationWindow(self.root, self.bridge)
         self.conversation.show()
 
+    def open_today_check_in(self):
+        self.show_today()
+        self.open_check_in(self.today)
+
+    def check_in_greeting(self, day):
+        return (
+            f"今天是 {day.isoformat()}，玩家刚点击今日打卡。"
+            "请以大肥鱼的口吻热情问候，并自然地问一个关于今天生活或学习的开放问题。"
+        )
+
+    def open_check_in(self, day):
+        record = self.check_ins.get(day)
+        is_new = record is None
+        if is_new:
+            if day != self.local_today():
+                return
+            self.check_ins.start(day, self.check_in_greeting(day))
+            self.render_month()
+        if day not in self.check_in_windows:
+            self.check_in_windows[day] = CheckInWindow(
+                self.root, self.bridge, self.check_ins, day, self.local_today, self.check_in_finished,
+            )
+        self.check_in_windows[day].show(retry=not is_new)
+
+    def check_in_finished(self, day):
+        self.render_month()
+
     def render_month(self):
         self.month_text.set(f"{self.month:%Y 年 %m 月}")
         weeks = calendar.Calendar().monthdayscalendar(self.month.year, self.month.month)
         numbers = [day for week in weeks for day in week]
+        last_day = calendar.monthrange(self.month.year, self.month.month)[1]
+        unlocked = self.check_ins.days_between(self.month, self.month.replace(day=last_day))
         for index, cell in enumerate(self.days):
-            day = numbers[index] if index < len(numbers) else 0
-            today = self.month == self.today.replace(day=1) and day == self.today.day
-            cell.configure(text=str(day) if day else "", foreground="#137164" if today else "")
+            number = numbers[index] if index < len(numbers) else 0
+            day = self.month.replace(day=number) if number else None
+            if day in unlocked:
+                cell.configure(text=str(number), command=lambda selected=day: self.open_check_in(selected))
+                cell.state(["!disabled"])
+            else:
+                cell.configure(text="■" if number else "")
+                cell.state(["disabled"])
 
     def move_month(self, offset):
         if offset > 0:
@@ -112,16 +153,23 @@ class CalendarWindow:
         self.render_month()
 
     def show_today(self):
-        self.today = date.today()
-        self.month = self.today.replace(day=1)
-        self.render_month()
+        self.update_today(show_current_month=True)
 
     def refresh_date(self):
-        current = date.today()
-        if self.today != current:
-            self.today = current
-            self.render_month()
+        self.update_today()
         self.schedule(15_000, self.refresh_date)
+
+    def update_today(self, *, show_current_month=False):
+        current = self.local_today()
+        changed = self.today != current
+        self.today = current
+        if show_current_month:
+            self.month = current.replace(day=1)
+        if changed or show_current_month:
+            self.render_month()
+        if changed:
+            for check_in in self.check_in_windows.values():
+                check_in.refresh()
 
     def toggle_character(self):
         visible = not (self.status and self.status.character_visible)
@@ -146,7 +194,7 @@ class CalendarWindow:
             self.work_source_settings.lift()
             self.work_source_settings.focus_set()
             return
-        self.work_source_settings = WorkSourceSettings(self.root, self.work_sources, date.today)
+        self.work_source_settings = WorkSourceSettings(self.root, self.work_sources, self.local_today)
 
     def queue_action(self, action, operation, message, bounds=None):
         self.pending_action = (action, operation, bounds)
