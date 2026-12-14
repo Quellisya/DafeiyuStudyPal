@@ -24,6 +24,12 @@ pub struct Presentation {
     ready: Mutex<Option<Result<(), String>>>,
 }
 
+impl Presentation {
+    pub async fn is_ready(&self) -> bool {
+        self.ready.lock().await.as_ref().is_some_and(Result::is_ok)
+    }
+}
+
 pub fn lock_profile(app: &AppHandle) -> anyhow::Result<File> {
     let folder = app.path().app_local_data_dir()?;
     fs::create_dir_all(&folder)?;
@@ -38,6 +44,7 @@ pub fn lock_profile(app: &AppHandle) -> anyhow::Result<File> {
 }
 
 pub async fn serve(app: AppHandle) -> anyhow::Result<()> {
+    crate::dafeiyu_turns::initialize(&app.state::<AppState>()).await?;
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let port = listener.local_addr()?.port();
     let token = uuid::Uuid::new_v4().simple().to_string();
@@ -45,6 +52,8 @@ pub async fn serve(app: AppHandle) -> anyhow::Result<()> {
         .route("/v1/status", get(status))
         .route("/v1/character", post(character))
         .route("/v1/settings", post(settings))
+        .route("/v1/turns", post(crate::dafeiyu_turns::start_turn))
+        .route("/v1/turns/:id", get(crate::dafeiyu_turns::get_turn))
         .route_layer(middleware::from_fn_with_state(format!("Bearer {token}"), authorize))
         .with_state(app.clone());
 
@@ -128,6 +137,12 @@ pub async fn bridge_open_settings(app: AppHandle) -> Result<(), String> {
 
 
 #[tauri::command]
+pub fn bridge_hide_character(app: AppHandle) -> Result<(), String> {
+    let window = app.get_webview_window("main").ok_or("找不到大肥鱼的角色窗。")?;
+    hide(&window)
+}
+
+#[tauri::command]
 pub fn bridge_close(app: AppHandle) -> Result<(), String> {
     app.get_webview_window("main")
         .ok_or_else(|| "找不到大肥鱼的角色窗。".to_string())?
@@ -149,12 +164,16 @@ struct CharacterRequest {
     calendar: Option<CalendarRect>,
 }
 
-async fn status(State(app): State<AppHandle>) -> Json<Value> {
+pub async fn model_configured(app: &AppHandle) -> bool {
     let state = app.state::<AppState>();
-    let model_configured = resolve_chat_provider(&app).is_some_and(|provider| {
+    resolve_chat_provider(app).is_some_and(|provider| {
         provider.provider == "deepseek" && !provider.api_key.trim().is_empty()
-    }) && slot_snapshot(&state.chat.llm).await.is_some();
-    let ready = app.state::<Presentation>().ready.lock().await.as_ref().is_some_and(Result::is_ok);
+    }) && slot_snapshot(&state.chat.llm).await.is_some()
+}
+
+async fn status(State(app): State<AppHandle>) -> Json<Value> {
+    let model_configured = model_configured(&app).await;
+    let ready = app.state::<Presentation>().is_ready().await;
     let visible = app.get_webview_window("main").is_some_and(|window| window.is_visible().unwrap_or(false));
     Json(json!({
         "bridge": "dafeiyu-lingchat",
@@ -165,7 +184,7 @@ async fn status(State(app): State<AppHandle>) -> Json<Value> {
     }))
 }
 
-fn failure(code: StatusCode, error: &str) -> Response {
+pub fn failure(code: StatusCode, error: &str) -> Response {
     (code, Json(json!({"bridge": "dafeiyu-lingchat", "version": 1, "error": error}))).into_response()
 }
 
@@ -197,7 +216,7 @@ async fn character(State(app): State<AppHandle>, Json(request): Json<CharacterRe
     }
 
     let operation = if request.visible == Some(false) {
-        window.hide().map_err(|err| err.to_string())
+        hide(&window)
     } else if let Some(rect) = request.calendar {
         if rect.left >= rect.right || rect.top >= rect.bottom {
             return failure(StatusCode::BAD_REQUEST, "日历窗口位置无效。");
@@ -259,4 +278,25 @@ fn dock(window: &tauri::WebviewWindow, rect: CalendarRect, show: bool) -> Result
 #[cfg(not(target_os = "windows"))]
 fn dock(_: &tauri::WebviewWindow, _: CalendarRect, _: bool) -> Result<(), String> {
     Err("桥接版角色窗需要 Windows。".into())
+}
+
+#[cfg(target_os = "windows")]
+fn hide(window: &tauri::WebviewWindow) -> Result<(), String> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+    };
+
+    let handle = window.hwnd().map_err(|error| error.to_string())?;
+    unsafe {
+        SetWindowPos(
+            HWND(handle.0), None, 0, 0, 0, 0,
+            SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+        )
+    }.map_err(|error| error.to_string())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn hide(window: &tauri::WebviewWindow) -> Result<(), String> {
+    window.hide().map_err(|error| error.to_string())
 }
