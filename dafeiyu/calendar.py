@@ -5,6 +5,7 @@ import threading
 import tkinter as tk
 from tkinter import ttk
 
+from .conversation import ConversationWindow
 from .lingchat import BridgeActionError, BridgeUnavailable
 from .windows import window_rect
 
@@ -18,6 +19,7 @@ class CalendarWindow:
         self.today = date.today()
         self.month = self.today.replace(day=1)
         self.status = None
+        self.conversation = None
         self.busy = False
         self.connection_text = tk.StringVar(root, "正在查找 LingChat 桥接版…")
         self.action_text = tk.StringVar(root)
@@ -80,6 +82,13 @@ class CalendarWindow:
         self.settings_button = ttk.Button(actions, text="LingChat 设置", command=self.open_settings)
         self.settings_button.pack(side="left", padx=(6, 0))
         ttk.Label(body, textvariable=self.action_text, wraplength=310).grid(sticky="w", pady=(5, 0))
+        self.chat_button = ttk.Button(body, text="和大肥鱼聊天", command=self.open_conversation)
+        self.chat_button.grid(sticky="w", pady=(4, 0))
+
+    def open_conversation(self):
+        if self.conversation is None:
+            self.conversation = ConversationWindow(self.root, self.bridge)
+        self.conversation.show()
 
     def render_month(self):
         self.month_text.set(f"{self.month:%Y 年 %m 月}")

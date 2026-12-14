@@ -13,7 +13,9 @@ class BridgeUnavailable(Exception):
 
 
 class BridgeActionError(Exception):
-    pass
+    def __init__(self, message, code=None):
+        super().__init__(message)
+        self.code = code
 
 
 class BridgeStarting(BridgeActionError):
@@ -25,6 +27,28 @@ class BridgeStatus:
     model_configured: bool
     character_ready: bool
     character_visible: bool
+
+
+@dataclass(frozen=True)
+class BridgeLine:
+    index: int
+    text: str
+    emotion: str
+    voice: str
+
+
+@dataclass(frozen=True)
+class BridgeTurn:
+    turn_id: str
+    state: str
+    presentation: str
+    lines: tuple[BridgeLine, ...]
+    error: str | None
+    result: str | None
+
+    @property
+    def finished(self):
+        return self.state != "running" and self.presentation != "pending"
 
 
 class LocalBridge:
@@ -78,7 +102,33 @@ class LocalBridge:
     def settings(self):
         return self._request("POST", "/v1/settings")
 
-    def _request(self, method, path, payload=None):
+    def start_turn(self, turn_id, *, text=None, instruction=None, background=False, retry=False):
+        payload = {"turn_id": turn_id, "text": text, "instruction": instruction,
+                   "background": background, "retry": retry}
+        return self._request("POST", "/v1/turns", payload, decode=self._decode_turn)
+
+    def turn(self, turn_id, *, after=-1):
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", turn_id) or type(after) is not int:
+            raise ValueError("invalid LingChat turn cursor")
+        return self._request("GET", f"/v1/turns/{turn_id}?after={after}", decode=self._decode_turn)
+
+    @staticmethod
+    def _decode_turn(data):
+        return BridgeTurn(
+            data["turn_id"], data["state"], data["presentation"],
+            tuple(BridgeLine(item["index"], item["text"], item["emotion"], item["voice"])
+                  for item in data["lines"]),
+            data.get("error"), data.get("result"),
+        )
+
+    @staticmethod
+    def _decode_status(data):
+        fields = ("model_configured", "character_ready", "character_visible")
+        if any(type(data[name]) is not bool for name in fields):
+            raise ValueError("invalid bridge status")
+        return BridgeStatus(*(data[name] for name in fields))
+
+    def _request(self, method, path, payload=None, *, decode=None):
         connection = None
         try:
             endpoint = json.loads(self.endpoint.read_text(encoding="utf-8"))
@@ -93,16 +143,13 @@ class LocalBridge:
                 headers["Content-Type"] = "application/json"
             connection.request(method, path, None if payload is None else json.dumps(payload), headers)
             response = connection.getresponse()
-            data = json.loads(response.read(8192))
+            data = json.loads(response.read(1_048_576))
             if data.get("bridge") != "dafeiyu-lingchat" or data.get("version") != 1:
                 raise ValueError("unexpected listener")
             if response.status != 200:
                 error_type = BridgeStarting if data.get("starting") is True else BridgeActionError
-                raise error_type(data.get("error", "LingChat 未能完成此操作。"))
-            fields = ("model_configured", "character_ready", "character_visible")
-            if any(type(data[name]) is not bool for name in fields):
-                raise ValueError("invalid bridge status")
-            return BridgeStatus(*(data[name] for name in fields))
+                raise error_type(data.get("error", "LingChat 未能完成此操作。"), data.get("code"))
+            return (decode or self._decode_status)(data)
         except (OSError, ValueError, KeyError, AttributeError, TypeError, http.client.HTTPException) as error:
             raise BridgeUnavailable("未连接 LingChat 桥接版，请启动后重试。") from error
         finally:

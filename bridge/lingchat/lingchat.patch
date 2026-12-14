@@ -1,3 +1,316 @@
+diff --git a/src-tauri/capabilities/desktop.json b/src-tauri/capabilities/desktop.json
+index b3970da..38e1b43 100644
+--- a/src-tauri/capabilities/desktop.json
++++ b/src-tauri/capabilities/desktop.json
+@@ -5,9 +5,6 @@
+   "windows": ["main", "settings"],
+   "platforms": ["windows", "linux", "macOS"],
+   "permissions": [
+-    "updater:default",
+-    "updater:allow-check",
+-    "updater:allow-download-and-install",
+     "process:allow-restart"
+   ]
+ }
+diff --git a/src-tauri/src/ai_service/game_system/auto_save.rs b/src-tauri/src/ai_service/game_system/auto_save.rs
+index 8700d31..6bfdd53 100644
+--- a/src-tauri/src/ai_service/game_system/auto_save.rs
++++ b/src-tauri/src/ai_service/game_system/auto_save.rs
+@@ -14,7 +14,7 @@ use crate::config::AppConfig;
+ use crate::db::entities::line::LineAttribute;
+ use crate::db::managers::save_repo::SaveRepo;
+ 
+-const AUTO_SAVE_PREFIX: &str = "自动存档";
++const AUTO_SAVE_PREFIX: &str = crate::dafeiyu_bridge::SAVE_TITLE;
+ const EXIT_SAVE_TIMEOUT_SECS: u64 = 5;
+ 
+ /// 一行是否属于「真实对话」——玩家发言或角色回复。
+diff --git a/src-tauri/src/ai_service/game_system/script_engine/events/dialog_event.rs b/src-tauri/src/ai_service/game_system/script_engine/events/dialog_event.rs
+index 7c53eb3..4833f1b 100644
+--- a/src-tauri/src/ai_service/game_system/script_engine/events/dialog_event.rs
++++ b/src-tauri/src/ai_service/game_system/script_engine/events/dialog_event.rs
+@@ -163,6 +163,7 @@ impl ScriptEvent for DialogueEvent {
+             display_name: Some(display_name.clone()),
+             display_subtitle: Some(display_subtitle.clone()),
+             duration: self.duration,
++            ..Default::default()
+         };
+         let thinking_buf = tokio::sync::Mutex::new(String::new());
+ 
+diff --git a/src-tauri/src/ai_service/message_system/generator.rs b/src-tauri/src/ai_service/message_system/generator.rs
+index 5d401a6..5fcb4b9 100644
+--- a/src-tauri/src/ai_service/message_system/generator.rs
++++ b/src-tauri/src/ai_service/message_system/generator.rs
+@@ -167,6 +167,58 @@ impl MessageGenerator {
+         self.execute_pipeline(context, "", None).await
+     }
+ 
++
++    /// Reuse the role memory without posting a reply or mutating the session.
++    pub(crate) async fn bridge_background(&self, instruction: &str) -> Result<String> {
++        let mut context = self.get_current_context().await?;
++        anyhow::ensure!(!context.is_empty(), "missing DeepSeek role memory");
++        context.push(LlmMessage::user(instruction));
++        let result = self.deps.llm.complete(&context).await?;
++        anyhow::ensure!(!result.trim().is_empty(), "empty DeepSeek response");
++        Ok(result)
++    }
++
++    /// Produce native replies using the character's existing emotion, translation
++    /// and voice path. The caller commits the lines before publishing the turn.
++    pub(crate) async fn bridge_message(
++        &self,
++        text: Option<&str>,
++        instruction: Option<&str>,
++    ) -> Result<(String, Vec<ReplyResponse>)> {
++        let started = self.handle_user_message(text).await?;
++        let mut context = self.get_current_context().await?;
++        anyhow::ensure!(!context.is_empty(), "missing DeepSeek role memory");
++        if let Some(instruction) = instruction {
++            context.push(LlmMessage::user(instruction));
++        }
++        let stream = self.deps.llm.complete_stream(&context).await?;
++        let (tx, mut rx) = mpsc::channel::<SentenceItem>(2);
++        let thinking = Arc::new(Mutex::new(String::new()));
++        let producer = StreamProducer::new(
++            stream, tx, self.deps.app.clone(), thinking.clone(), Default::default(),
++        );
++        let sentence_deps = SentenceDeps::from(&self.deps);
++        let overrides = ReplyOverrides { bridge: true, ..Default::default() };
++        let consume = async {
++            let mut replies = Vec::new();
++            while let Some((sentence, _, is_final)) = rx.recv().await {
++                if let Some(reply) = consume_sentence(
++                    &sentence_deps, sentence, text.unwrap_or_default(), is_final,
++                    started.seq, &thinking, &overrides,
++                ).await? {
++                    replies.push(reply);
++                }
++            }
++            Ok(replies)
++        };
++        let (result, mut replies) = tokio::try_join!(producer.run(), consume)?;
++        anyhow::ensure!(!replies.is_empty(), "no presentable DeepSeek reply");
++        for reply in &mut replies { reply.is_final = false; }
++        if let Some(last) = replies.last_mut() { last.is_final = true; }
++        self.cleanup_temp_message(&started).await?;
++        Ok((result, replies))
++    }
++
+     // ============================================================
+     // 子步骤
+     // ============================================================
+@@ -660,6 +712,7 @@ impl From<&GeneratorDeps> for SentenceDeps {
+ /// 生成路径用默认值，不覆盖任何字段。
+ #[derive(Default, Clone)]
+ pub struct ReplyOverrides {
++    pub bridge: bool,
+     pub display_name: Option<String>,
+     pub display_subtitle: Option<String>,
+     pub duration: Option<f64>,
+@@ -684,12 +737,27 @@ pub(crate) async fn consume_sentence(
+ 
+     // 1. 解析情绪分段
+     let mut segments = parse_segments(deps, &sentence);
++    if overrides.bridge && segments.is_empty() && !sentence.contains('【') {
++        segments = parse_segments(deps, &format!("【正常】{sentence}"));
++    }
+     if segments.is_empty() {
+         return Ok(None);
+     }
+ 
+     // 2. 富化：翻译 + 语音
+-    enrich_segments(deps, &mut segments).await?;
++    if overrides.bridge {
++        match tokio::time::timeout(
++            std::time::Duration::from_secs(25), enrich_segments(deps, &mut segments)
++        ).await {
++            Ok(Ok(())) => {}
++            failure => {
++                tracing::warn!("Dafeiyu voice unavailable: {failure:?}");
++                for segment in &mut segments { segment.voice_file.clear(); }
++            }
++        }
++    } else {
++        enrich_segments(deps, &mut segments).await?;
++    }
+ 
+     // 3. 构建前端响应
+     let mut response = build_reply_response(
+diff --git a/src-tauri/src/db/managers/save_repo.rs b/src-tauri/src/db/managers/save_repo.rs
+index 8e7723e..1635cf7 100644
+--- a/src-tauri/src/db/managers/save_repo.rs
++++ b/src-tauri/src/db/managers/save_repo.rs
+@@ -281,6 +281,25 @@ impl SaveRepo {
+         db: &DatabaseConnection,
+         save_id: i32,
+         input_lines: &[GameLine],
++    ) -> Result<()> {
++        Self::sync_lines_with_receipt(db, save_id, input_lines, None).await
++    }
++
++    pub async fn sync_bridge_lines(
++        db: &DatabaseConnection,
++        save_id: i32,
++        input_lines: &[GameLine],
++        turn_id: &str,
++        receipt: &str,
++    ) -> Result<()> {
++        Self::sync_lines_with_receipt(db, save_id, input_lines, Some((turn_id, receipt))).await
++    }
++
++    async fn sync_lines_with_receipt(
++        db: &DatabaseConnection,
++        save_id: i32,
++        input_lines: &[GameLine],
++        receipt: Option<(&str, &str)>,
+     ) -> Result<()> {
+         let db_lines = Self::get_line_list(db, save_id).await?;
+ 
+@@ -468,6 +487,9 @@ impl SaveRepo {
+         active.update_date = Set(Utc::now().naive_utc());
+         active.update(&txn).await.map_err(|e| anyhow!("{e}"))?;
+ 
++        if let Some((id, receipt)) = receipt {
++            crate::dafeiyu_turns::write_receipt(&txn, id, receipt).await?;
++        }
+         txn.commit().await.map_err(|e| anyhow!("{e}"))?;
+ 
+         Ok(())
+diff --git a/src-tauri/src/init/static_copy.rs b/src-tauri/src/init/static_copy.rs
+index 983ff44..914ba3e 100644
+--- a/src-tauri/src/init/static_copy.rs
++++ b/src-tauri/src/init/static_copy.rs
+@@ -60,14 +60,14 @@ fn resolve_data_dir_impl(_app: &tauri::AppHandle) -> PathBuf {
+         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+             .parent()
+             .unwrap()
+-            .join("data")
++            .join("dafeiyu-data")
+     } else {
+         // 桌面端便携发布：data 目录放在 exe 旁边
+         std::env::current_exe()
+             .unwrap()
+             .parent()
+             .unwrap()
+-            .join("data")
++            .join("dafeiyu-data")
+     }
+ }
+ 
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index 52294e4..d83373e 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -4,6 +4,8 @@ mod ai_service;
+ mod api;
+ mod cast;
+ mod config;
++mod dafeiyu_bridge;
++mod dafeiyu_turns;
+ mod db;
+ mod init;
+ mod lan_sync;
+@@ -286,12 +288,13 @@ pub fn run() {
+ 
+     // 桌面端额外插件
+     #[cfg(desktop)]
+-    let builder = builder
+-        .plugin(tauri_plugin_updater::Builder::new().build())
+-        .plugin(tauri_plugin_process::init());
++    let builder = builder.plugin(tauri_plugin_process::init());
+ 
+     builder
+         .setup(move |app| {
++            app.manage(dafeiyu_bridge::lock_profile(app.handle())?);
++            app.manage(dafeiyu_bridge::Presentation::default());
++            app.manage(dafeiyu_turns::Turns::default());
+             // 设置日志桥接的应用句柄
+             utils::log_bridge::set_app_handle(app.handle().clone());
+ 
+@@ -432,28 +435,6 @@ pub fn run() {
+                 manager
+             };
+ 
+-            // 创建主动系统
+-            let proactive = std::sync::Arc::new(tokio::sync::Mutex::new(
+-                ai_service::proactive_system::ProactiveSystem::new(
+-                    app.handle().clone(),
+-                    db.clone(),
+-                    ai_service.clone(),
+-                    ChatComponents {
+-                        llm: chat.llm.clone(),
+-                        processor: chat.processor.clone(),
+-                        translator: chat.translator.clone(),
+-                    },
+-                    tool_registry.clone(),
+-                    generation_lock.clone(),
+-                ),
+-            ));
+-
+-            // 在 Tauri 运行时上启动主动系统循环
+-            let proactive_clone = proactive.clone();
+-            tauri::async_runtime::spawn(async move {
+-                ai_service::proactive_system::ProactiveSystem::start(proactive_clone).await;
+-            });
+-
+             // 创建成就管理器
+             let achievement_manager = std::sync::Arc::new(tokio::sync::Mutex::new(
+                 achievements::manager::AchievementManager::new(&api::data_dir()),
+@@ -503,7 +484,7 @@ pub fn run() {
+                     tool_registry,
+                     tool_settings,
+                     plugin_manager,
+-                    proactive_system: Some(proactive),
++                    proactive_system: None,
+                     achievement_manager,
+                     screen_analyzer,
+                     screenshot_capture,
+@@ -567,19 +548,7 @@ pub fn run() {
+                 .ok_or_else(|| tauri::Error::AssetNotFound("main window not found".to_string()))?;
+ 
+             // 设置退出自动存档的关闭处理器
+-            ai_service::game_system::auto_save::AutoSaveManager::setup_close_handler(
+-                app.handle().clone(),
+-                window.clone(),
+-                auto_save_manager.clone(),
+-            );
+ 
+-            // 启动定期自动存档循环（间隔读自配置，热生效）
+-            tauri::async_runtime::spawn(async move {
+-                ai_service::game_system::auto_save::AutoSaveManager::run_periodic(
+-                    auto_save_manager,
+-                )
+-                .await;
+-            });
+ 
+             // 桌宠点击穿透：全局轮询鼠标位置，只有落在前端上报的 solid 区域内才接收鼠标事件，
+             // 其余透明区域把点击让给底下的窗口。
+@@ -669,10 +638,22 @@ pub fn run() {
+                 });
+             }
+ 
++            let bridge_app = app.handle().clone();
++            tauri::async_runtime::spawn(async move {
++                if let Err(error) = dafeiyu_bridge::serve(bridge_app).await {
++                    tracing::error!("Dafeiyu bridge listener: {error:#}");
++                }
++            });
++
+             Ok(())
+         })
+         // 注册所有 API 命令
+         .invoke_handler(tauri::generate_handler![
++            dafeiyu_bridge::bridge_load_session,
++            dafeiyu_bridge::bridge_pet_ready,
++            dafeiyu_turns::bridge_line_state,
++            dafeiyu_bridge::bridge_open_settings,
++            dafeiyu_bridge::bridge_close,
+             utils::log_bridge::get_log_history,
+             utils::log_bridge::open_log_window,
+             utils::log_bridge::is_log_window_open,
+diff --git a/src-tauri/tauri.conf.json b/src-tauri/tauri.conf.json
+index a650303..454167c 100644
 --- a/src-tauri/tauri.conf.json
 +++ b/src-tauri/tauri.conf.json
 @@ -1,8 +1,8 @@
@@ -53,134 +366,8 @@
      }
    }
  }
---- a/src-tauri/src/lib.rs
-+++ b/src-tauri/src/lib.rs
-@@ -4,6 +4,7 @@
- mod api;
- mod cast;
- mod config;
-+mod dafeiyu_bridge;
- mod db;
- mod init;
- mod lan_sync;
-@@ -286,12 +287,12 @@
- 
-     // 桌面端额外插件
-     #[cfg(desktop)]
--    let builder = builder
--        .plugin(tauri_plugin_updater::Builder::new().build())
--        .plugin(tauri_plugin_process::init());
-+    let builder = builder.plugin(tauri_plugin_process::init());
- 
-     builder
-         .setup(move |app| {
-+            app.manage(dafeiyu_bridge::lock_profile(app.handle())?);
-+            app.manage(dafeiyu_bridge::Presentation::default());
-             // 设置日志桥接的应用句柄
-             utils::log_bridge::set_app_handle(app.handle().clone());
- 
-@@ -432,28 +433,6 @@
-                 manager
-             };
- 
--            // 创建主动系统
--            let proactive = std::sync::Arc::new(tokio::sync::Mutex::new(
--                ai_service::proactive_system::ProactiveSystem::new(
--                    app.handle().clone(),
--                    db.clone(),
--                    ai_service.clone(),
--                    ChatComponents {
--                        llm: chat.llm.clone(),
--                        processor: chat.processor.clone(),
--                        translator: chat.translator.clone(),
--                    },
--                    tool_registry.clone(),
--                    generation_lock.clone(),
--                ),
--            ));
--
--            // 在 Tauri 运行时上启动主动系统循环
--            let proactive_clone = proactive.clone();
--            tauri::async_runtime::spawn(async move {
--                ai_service::proactive_system::ProactiveSystem::start(proactive_clone).await;
--            });
--
-             // 创建成就管理器
-             let achievement_manager = std::sync::Arc::new(tokio::sync::Mutex::new(
-                 achievements::manager::AchievementManager::new(&api::data_dir()),
-@@ -503,7 +482,7 @@
-                     tool_registry,
-                     tool_settings,
-                     plugin_manager,
--                    proactive_system: Some(proactive),
-+                    proactive_system: None,
-                     achievement_manager,
-                     screen_analyzer,
-                     screenshot_capture,
-@@ -669,10 +648,21 @@
-                 });
-             }
- 
-+            let bridge_app = app.handle().clone();
-+            tauri::async_runtime::spawn(async move {
-+                if let Err(error) = dafeiyu_bridge::serve(bridge_app).await {
-+                    tracing::error!("Dafeiyu bridge listener: {error:#}");
-+                }
-+            });
-+
-             Ok(())
-         })
-         // 注册所有 API 命令
-         .invoke_handler(tauri::generate_handler![
-+            dafeiyu_bridge::bridge_load_session,
-+            dafeiyu_bridge::bridge_pet_ready,
-+            dafeiyu_bridge::bridge_open_settings,
-+            dafeiyu_bridge::bridge_close,
-             utils::log_bridge::get_log_history,
-             utils::log_bridge::open_log_window,
-             utils::log_bridge::is_log_window_open,
---- a/src-tauri/capabilities/desktop.json
-+++ b/src-tauri/capabilities/desktop.json
-@@ -5,9 +5,6 @@
-   "windows": ["main", "settings"],
-   "platforms": ["windows", "linux", "macOS"],
-   "permissions": [
--    "updater:default",
--    "updater:allow-check",
--    "updater:allow-download-and-install",
-     "process:allow-restart"
-   ]
- }
---- a/src-tauri/src/init/static_copy.rs
-+++ b/src-tauri/src/init/static_copy.rs
-@@ -60,14 +60,14 @@
-         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-             .parent()
-             .unwrap()
--            .join("data")
-+            .join("dafeiyu-data")
-     } else {
-         // 桌面端便携发布：data 目录放在 exe 旁边
-         std::env::current_exe()
-             .unwrap()
-             .parent()
-             .unwrap()
--            .join("data")
-+            .join("dafeiyu-data")
-     }
- }
- 
---- a/src-tauri/src/ai_service/game_system/auto_save.rs
-+++ b/src-tauri/src/ai_service/game_system/auto_save.rs
-@@ -14,7 +14,7 @@
- use crate::db::entities::line::LineAttribute;
- use crate::db::managers::save_repo::SaveRepo;
- 
--const AUTO_SAVE_PREFIX: &str = "自动存档";
-+const AUTO_SAVE_PREFIX: &str = crate::dafeiyu_bridge::SAVE_TITLE;
- const EXIT_SAVE_TIMEOUT_SECS: u64 = 5;
- 
- /// 一行是否属于「真实对话」——玩家发言或角色回复。
+diff --git a/src/App.vue b/src/App.vue
+index 2764652..7c1ca51 100644
 --- a/src/App.vue
 +++ b/src/App.vue
 @@ -16,7 +16,7 @@
@@ -210,11 +397,10 @@
  
    // ASR 全局初始化（仅主窗口一次）：auto_listen 能量监测门控 + 事件监听。
    // useAsrInput 状态是模块级单例，GameDialog / ChatInput（桌宠）的 mic 按钮
-@@ -302,6 +306,18 @@
-   onMounted(async () => {
+@@ -303,6 +307,18 @@
      // 初始化 UI Store（加载角色 tips）
      initUIStore();
-+
+ 
 +    if (isMainWindow) {
 +      try {
 +        const session = await invoke<WebInitData>("bridge_load_session");
@@ -226,33 +412,176 @@
 +        await invoke("bridge_pet_ready", { error: String(error) });
 +      }
 +    }
- 
++
      // 启动时自动弹出独立日志窗口（仅主窗口触发，开关在日志页设置）
      if (
---- a/src/router/index.ts
-+++ b/src/router/index.ts
-@@ -7,6 +7,7 @@
- const ComapionMode = () => import("../components/views/CompanionMode.vue");
- const MainMenu = () => import("../components/views/MainMenu.vue");
- const PetMode = () => import("../components/views/PetMode.vue");
-+const BridgeSettings = () => import("../components/views/BridgeSettings.vue");
- const Second = () => import("../components/views/Second.vue");
- const LogWindow = () => import("../components/views/LogWindow.vue");
- const CastWindow = () => import("../components/views/CastWindow.vue");
-@@ -32,6 +33,10 @@
-     path: "/credit",
-     name: "Credits",
-     component: Credits,
-+  },
-+  {
-+    path: "/bridge-settings",
-+    component: BridgeSettings,
-   },
-   {
-     path: "/pet",
+       getCurrentWindow().label === "main" &&
+diff --git a/src/components/pet/DialogueBox.vue b/src/components/pet/DialogueBox.vue
+index 4997c91..77b9fa9 100644
+--- a/src/components/pet/DialogueBox.vue
++++ b/src/components/pet/DialogueBox.vue
+@@ -106,7 +106,7 @@
+   );
+ 
+   watch(
+-    [() => uiStore.showCharacterLine, () => gameStore.currentStatus],
++    [() => uiStore.showCharacterLine, () => gameStore.currentStatus, () => uiStore.bridgeLine],
+     ([newLine, newStatus]) => {
+       if (newLine && newLine !== "" && newStatus === "responding") {
+         currentDisplayedText.value = "";
+diff --git a/src/components/pet/GameRolesStage.vue b/src/components/pet/GameRolesStage.vue
+index e2f85fd..6a1a095 100644
+--- a/src/components/pet/GameRolesStage.vue
++++ b/src/components/pet/GameRolesStage.vue
+@@ -127,12 +127,13 @@
+       />
+     </div>
+ 
+-    <audio ref="mainAudio" @ended="onAudioEnded"></audio>
++    <audio ref="mainAudio"></audio>
+   </div>
+ </template>
+ 
+ <script setup lang="ts">
+   import { ref, computed, watch, onMounted, onUnmounted } from "vue";
++  import { invoke } from "@tauri-apps/api/core";
+   import { useI18n } from "vue-i18n";
+   import { getVoiceAudio } from "@/api/services/game-info";
+   import { useGameStore } from "@/stores/modules/game";
+@@ -207,37 +208,69 @@
+ 
+   // --- 音频 ---
+   watch(
+-    () => uiStore.currentAvatarAudio,
+-    async (newAudio) => {
+-      if (!mainAudio.value) return;
++    [() => uiStore.currentAvatarAudio, () => uiStore.bridgeLine],
++    async ([newAudio, line], _previous, onCleanup) => {
++      const audio = mainAudio.value;
++      let valid = true;
++      let settled = false;
++      let reporting = Promise.resolve();
++      let timeout: number | undefined;
+ 
+-      if (newAudio === "None" || !newAudio) {
++      const report = (state: string) => {
++        if (!line) return reporting;
++        reporting = reporting.then(() => invoke<void>("bridge_line_state", { ...line, state }))
++          .catch(console.error);
++        return reporting;
++      };
++
++      const finish = async (state: "played" | "unavailable") => {
++        if (!valid || settled) return;
++        settled = true;
++        window.clearTimeout(timeout);
++        if (state === "unavailable") audio?.pause();
++        setVoicePlaying(false);
++        await report(state);
++        if (!valid) return;
++        uiStore.bridgeVoicePending = false;
++        emit("audio-ended");
++      };
++      const onEnded = () => void finish("played");
++      const onError = () => void finish("unavailable");
++
++      onCleanup(() => {
++        valid = false;
++        window.clearTimeout(timeout);
++        audio?.removeEventListener("ended", onEnded);
++        audio?.removeEventListener("error", onError);
++        audio?.pause();
+         voiceDataUrl.value = "";
+-        mainAudio.value.pause();
+-        mainAudio.value.currentTime = 0;
+         setVoicePlaying(false);
++      });
++
++      if (!audio || !newAudio || newAudio === "None") {
++        await finish("unavailable");
+         return;
+       }
+ 
++      emit("audio-started");
++      timeout = window.setTimeout(onError, 15000);
+       try {
+         const dataUrl = await getVoiceAudio(newAudio);
++        if (!valid || settled) return;
+         voiceDataUrl.value = dataUrl;
+-        mainAudio.value.src = dataUrl;
+-        mainAudio.value.load();
+-        mainAudio.value.volume = uiStore.characterVolume / 100;
+-        // TTS 播放中 ASR 禁用（外放 TTS 进麦克风会误识别 AI 自己的话）
+-        mainAudio.value
+-          .play()
+-          .then(() => {
+-            setVoicePlaying(true);
+-            emit("audio-started");
+-          })
+-          .catch((e) => {
+-            console.error("播放失败", e);
+-            setVoicePlaying(false);
+-          });
+-      } catch (e) {
+-        console.error("获取语音文件失败:", e);
++        audio.addEventListener("ended", onEnded);
++        audio.addEventListener("error", onError);
++        audio.src = dataUrl;
++        audio.volume = uiStore.characterVolume / 100;
++        await audio.play();
++        if (!valid || settled) return;
++        setVoicePlaying(true);
++        void report("playing");
++        window.clearTimeout(timeout);
++        timeout = window.setTimeout(onError, 120000);
++      } catch (error) {
++        console.error("配音不可用", error);
++        await finish("unavailable");
+       }
+     }
+   );
+@@ -249,11 +282,6 @@
+     }
+   );
+ 
+-  const onAudioEnded = () => {
+-    setVoicePlaying(false);
+-    emit("audio-ended");
+-  };
+-
+   // --- 语音输入（与桌面 GameDialog 同源：useAsrInput 模块级单例共享会话） ---
+   const asrInput = useAsrInput();
+   const asrStore = useAsrStore();
+diff --git a/src/components/views/PetMode.vue b/src/components/views/PetMode.vue
+index 49299a4..fb5c064 100644
 --- a/src/components/views/PetMode.vue
 +++ b/src/components/views/PetMode.vue
-@@ -57,11 +57,8 @@
+@@ -2,8 +2,6 @@
+   <div
+     id="pet-app"
+     :style="appStyleVars"
+-    @mouseenter="handleMouseEnter"
+-    @mouseleave="handleMouseLeave"
+     class="relative flex h-(--app-height) w-(--app-width) flex-col items-center justify-start
+       overflow-hidden bg-transparent transition-none select-none"
+   >
+@@ -40,14 +38,7 @@
+       </div>
+     </DragArea>
+ 
+-    <!-- ChatInput 区域 -->
+-    <div
+-      ref="chatContainer"
+-      class="flex w-full shrink-0 items-start justify-center bg-transparent transition-none"
+-      :style="{ height: 'var(--chat-h)' }"
+-    >
+-      <ChatInput ref="ChatInputRef" :visible="showChatInput" @message-sent="handleMessageSent" />
+-    </div>
++
+   </div>
+ </template>
+ 
+@@ -57,33 +48,24 @@
    import { useSettingsStore } from "@/stores/modules/settings";
    import { useUIStore } from "@/stores/modules/ui/ui";
    import { invoke } from "@tauri-apps/api/core";
@@ -263,8 +592,10 @@
 -  import { useRouter } from "vue-router";
    import { useFileDrop } from "../pet/useFileDrop";
  
-   import ChatInput from "../pet/ChatInput.vue";
-@@ -71,8 +68,6 @@
+-  import ChatInput from "../pet/ChatInput.vue";
+   import DialogueBox from "../pet/DialogueBox.vue";
+   import DragArea from "../pet/DragArea.vue";
+   import GameRolesStage from "../pet/GameRolesStage.vue";
    import PetNotification from "../pet/PetNotification.vue";
    import { BASE_AVATAR_SIZE, CHAT_BASE_H, DIALOG_MAX_BASE } from "../pet/constants";
  
@@ -273,7 +604,18 @@
    const gameStore = useGameStore();
    const settingsStore = useSettingsStore();
    const uiStore = useUIStore();
-@@ -105,13 +100,9 @@
+ 
+-  const showChatInput = ref(false);
+   const { isDragging, hasFile } = useFileDrop();
+ 
+   const avatarContainer = ref<HTMLElement | null>(null);
+-  const chatContainer = ref<HTMLElement | null>(null);
+   const gameDialogRef = ref<InstanceType<typeof DialogueBox> | null>(null);
+-  const ChatInputRef = ref<InstanceType<typeof ChatInput> | null>(null);
+ 
+   const appStyleVars = computed(() => {
+     const scale = settingsStore.pet?.scale || 1.0;
+@@ -105,13 +87,9 @@
      return { width: S, height: S + dialogH + chatH };
    };
  
@@ -290,7 +632,7 @@
    };
  
    let hitTestInterval: number | undefined;
-@@ -127,7 +118,7 @@
+@@ -127,7 +105,7 @@
        const scale = Number(event.payload?.scale);
        if (!Number.isNaN(scale)) {
          settingsStore.pet.scale = scale;
@@ -299,7 +641,7 @@
        }
      });
  
-@@ -159,8 +150,13 @@
+@@ -159,8 +137,13 @@
      document.body.style.backgroundColor = "transparent";
      document.documentElement.style.backgroundColor = "transparent";
  
@@ -315,7 +657,26 @@
  
      // 2. 启动 100ms 一次的 solid bounds 测试
      hitTestInterval = window.setInterval(() => {
-@@ -203,7 +199,7 @@
+@@ -184,18 +167,6 @@
+         rects.push({ x: r.x, y: r.y, width: r.width, height: r.height });
+       }
+ 
+-      // 输入框显示时，加入 solid region
+-      if (chatContainer.value && showChatInput.value) {
+-        const r = chatContainer.value.getBoundingClientRect();
+-        // 输入框稍微拓宽，保证极小尺寸下的鼠标判定连贯性
+-        rects.push({
+-          x: r.x - 20,
+-          y: r.y - 20,
+-          width: r.width + 40,
+-          height: r.height + 40,
+-        });
+-      }
+-
+       invoke("update_solid_regions", { rects }).catch(console.error);
+     }, 100);
+   });
+@@ -203,7 +174,7 @@
    watch(
      () => settingsStore.pet?.scale,
      () => {
@@ -324,7 +685,35 @@
      }
    );
  
-@@ -260,37 +256,7 @@
+@@ -233,64 +204,14 @@
+     }
+   });
+ 
+-  const handleMessageSent = (message: string) => {
+-    gameStore.appendGameMessage({
+-      type: "message",
+-      displayName: gameStore.userName,
+-      content: message,
+-    });
+-  };
+-
+-  const handleMouseEnter = () => {
+-    showChatInput.value = true;
+-  };
+-
+-  const handleMouseLeave = () => {
+-    if (ChatInputRef.value?.isTyping()) {
+-      showChatInput.value = true;
+-      return;
+-    } else {
+-      showChatInput.value = false;
+-    }
+-  };
+-
+   const handleAvatarClick = () => {
++    if (uiStore.bridgeVoicePending) return;
+     manualTriggerContinue();
+     eventQueue.continue();
      resetInteraction();
    };
  
@@ -363,7 +752,30 @@
  
    // 自动打字/对话逻辑
    let timerId: any = null;
-@@ -357,24 +323,7 @@
+@@ -307,12 +228,12 @@
+   };
+ 
+   const tryAutoAdvance = () => {
+-    if (!uiStore.autoMode) return;
++    if (!uiStore.autoMode && !uiStore.bridgeLine) return;
+     if (isContinueTriggered.value) return;
+     if (gameStore.currentStatus !== "responding") return;
+ 
+     const typing = gameDialogRef.value?.isTyping ?? false;
+-    if (typing || !audioFinished.value) return;
++    if (typing || !audioFinished.value || uiStore.bridgeVoicePending) return;
+ 
+     if (timerId) clearTimeout(timerId);
+     timerId = setTimeout(() => {
+@@ -327,6 +248,7 @@
+ 
+   const handleAudioStarted = () => {
+     audioFinished.value = false;
++    if (timerId) clearTimeout(timerId);
+   };
+ 
+   const handleAudioFinished = () => {
+@@ -357,24 +279,7 @@
      uiStore.autoMode = !uiStore.autoMode;
    };
  
@@ -389,3 +801,134 @@
  </script>
  
  <style scoped>
+diff --git a/src/core/events/event-queue.ts b/src/core/events/event-queue.ts
+index 75a01de..e13525a 100644
+--- a/src/core/events/event-queue.ts
++++ b/src/core/events/event-queue.ts
+@@ -1,3 +1,4 @@
++import { invoke } from "@tauri-apps/api/core";
+ import { useGameStore } from "../../stores/modules/game";
+ import { useSettingsStore } from "../../stores/modules/settings";
+ import { useUIStore } from "../../stores/modules/ui/ui";
+@@ -29,7 +30,7 @@ export class EventQueue {
+     //     AUTO 的推进延迟可调、AI 连发时 i+1 常落在 i 已展示完、AUTO 还没推进的窗口，
+     //     此时仍应合并。isWaitingForUser 在 i 展示期间到被推进前恒为 true，比瞬时状态稳。
+     // 不含用户点击（点击跳过后 isTyping 已变 false，但武装已在到达时定格）。
+-    if (event.type === "reply") {
++    if (event.type === "reply" && !event.bridgeLine) {
+       const settings = useSettingsStore();
+       const gameStore = useGameStore();
+       const uiStore = useUIStore();
+@@ -90,6 +91,9 @@ export class EventQueue {
+     // 如果事件需要等待用户继续，就等待
+     if (this.shouldWaitForUser(event)) {
+       await this.waitForUserContinue();
++      if (event.type === "reply" && event.bridgeLine) {
++        await invoke("bridge_line_state", { ...event.bridgeLine, state: "finished" });
++      }
+     } else {
+       await this.waitForDuration(event.duration);
+       console.log("等待" + event.duration + "秒");
+@@ -122,6 +126,7 @@ export class EventQueue {
+ 
+   // 用户继续的方法
+   public continue(): boolean {
++    if (useUIStore().bridgeVoicePending) return true;
+     let needWait = false; // 这个用于标记下个消息是否还没到来，要想继续还需要等待的信号
+ 
+     if (this.currentResolve) {
+@@ -161,6 +166,10 @@ export class EventQueue {
+     const gameStore = useGameStore();
+     gameStore.currentStatus = "input";
+     gameStore.currentLine = "";
++    const uiStore = useUIStore();
++    uiStore.bridgeLine = null;
++    uiStore.bridgeVoicePending = false;
++    uiStore.currentAvatarAudio = "None";
+   }
+ 
+   /** 查看队头「下一个要处理」的事件（跳过 thinking），不消费队列。 */
+diff --git a/src/core/events/processors/dialogue-processor.ts b/src/core/events/processors/dialogue-processor.ts
+index fdb637a..5f30aff 100644
+--- a/src/core/events/processors/dialogue-processor.ts
++++ b/src/core/events/processors/dialogue-processor.ts
+@@ -62,6 +62,8 @@ export default class DialogueProcessor implements IEventProcessor {
+     role.emotion = event.emotion || "正常";
+     role.originalEmotion = event.originalTag || "正常";
+     gameStore.currentInteractRoleId = role.roleId;
++    uiStore.bridgeLine = event.bridgeLine ?? null;
++    uiStore.bridgeVoicePending = Boolean(event.bridgeLine && event.audioFile);
+     uiStore.currentAvatarAudio = event.audioFile || "None";
+     // 前端触发对话/播放回复音频时，把该句语音广播给投屏客户端（远端设备同步播放）。
+     // 仅主窗口处理 ai:reply 事件，这里每句回复恰好执行一次；投屏服务未运行时命令内 no-op。
+diff --git a/src/router/index.ts b/src/router/index.ts
+index 89fb712..f7c91c5 100644
+--- a/src/router/index.ts
++++ b/src/router/index.ts
+@@ -7,6 +7,7 @@ const Credits = () => import("../components/views/Credits.vue");
+ const ComapionMode = () => import("../components/views/CompanionMode.vue");
+ const MainMenu = () => import("../components/views/MainMenu.vue");
+ const PetMode = () => import("../components/views/PetMode.vue");
++const BridgeSettings = () => import("../components/views/BridgeSettings.vue");
+ const Second = () => import("../components/views/Second.vue");
+ const LogWindow = () => import("../components/views/LogWindow.vue");
+ const CastWindow = () => import("../components/views/CastWindow.vue");
+@@ -33,6 +34,10 @@ const routes = [
+     name: "Credits",
+     component: Credits,
+   },
++  {
++    path: "/bridge-settings",
++    component: BridgeSettings,
++  },
+   {
+     path: "/pet",
+     name: "PetMode",
+diff --git a/src/stores/modules/ui/ui.ts b/src/stores/modules/ui/ui.ts
+index 1454499..2cc0ebd 100644
+--- a/src/stores/modules/ui/ui.ts
++++ b/src/stores/modules/ui/ui.ts
+@@ -4,6 +4,7 @@ import { useSettingsStore } from "../settings";
+ import { saveBgmState } from "../../../api/services/music";
+ import { saveAmbientState } from "../../../api/services/ambient";
+ import { i18n } from "@/locales";
++import type { BridgeLineRef } from "@/types/script";
+ 
+ // 通知类型
+ export type NotificationType = "error" | "success" | "info" | "warning";
+@@ -49,6 +50,8 @@ interface UIState {
+ 
+   currentSoundEffect: string;
+   currentAvatarAudio: string;
++  bridgeLine: BridgeLineRef | null;
++  bridgeVoicePending: boolean;
+   autoMode: boolean;
+ 
+   // 环境音轨道列表（多轨并行，最多8轨）
+@@ -118,6 +121,8 @@ export const useUIStore = defineStore("ui", {
+ 
+     currentSoundEffect: "None",
+     currentAvatarAudio: "None",
++    bridgeLine: null,
++    bridgeVoicePending: false,
+     autoMode: false,
+ 
+     // 环境音轨道列表初始值
+diff --git a/src/types/script.ts b/src/types/script.ts
+index 7712c9f..f806b6c 100644
+--- a/src/types/script.ts
++++ b/src/types/script.ts
+@@ -24,7 +24,13 @@ export interface ScriptPlayerEvent extends ScriptEvent {
+   emotion?: string;
+ }
+ 
++export interface BridgeLineRef {
++  turnId: string;
++  index: number;
++}
++
+ export interface ScriptDialogueEvent extends ScriptEvent {
++  bridgeLine?: BridgeLineRef;
+   type: "reply";
+   character?: string;
+   roleId: number;
