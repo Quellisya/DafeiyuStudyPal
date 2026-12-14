@@ -8,6 +8,7 @@ from tkinter import ttk
 from .check_in_window import CheckInWindow
 from .check_ins import CheckInStore
 from .conversation import ConversationWindow
+from .free_chat import FreeChatStore
 from .lingchat import BridgeActionError, BridgeUnavailable
 from .windows import window_rect
 from .work_source_settings import WorkSourceSettings
@@ -29,7 +30,7 @@ class CalendarWindow:
         self.month = self.today.replace(day=1)
         self.status = None
         self.conversation = None
-        self.busy = False
+        self.active_action = None
         self.connection_text = tk.StringVar(root, "正在查找 LingChat 桥接版…")
         self.action_text = tk.StringVar(root)
         self.month_text = tk.StringVar(root)
@@ -94,12 +95,25 @@ class CalendarWindow:
         ttk.Label(body, textvariable=self.action_text, wraplength=310).grid(sticky="w", pady=(5, 0))
         self.check_in_button = ttk.Button(body, text="今日打卡", command=self.open_today_check_in)
         self.check_in_button.grid(sticky="w", pady=(4, 0))
-        self.chat_button = ttk.Button(body, text="和大肥鱼聊天", command=self.open_conversation)
+        self.chat_button = ttk.Button(body, text="自由聊天", command=self.open_conversation)
         self.chat_button.grid(sticky="w", pady=(4, 0))
 
+    def is_today_unlocked(self):
+        return self.check_ins.get(self.local_today()) is not None
+
+    def refresh_conversation_controls(self):
+        self.chat_button.state(["!disabled" if self.is_today_unlocked() else "disabled"])
+        if self.conversation is not None:
+            self.conversation.refresh()
+
     def open_conversation(self):
+        self.update_today()
+        if not self.is_today_unlocked():
+            return
         if self.conversation is None:
-            self.conversation = ConversationWindow(self.root, self.bridge)
+            self.conversation = ConversationWindow(
+                self.root, self.bridge, FreeChatStore(self.check_ins.path), self.is_today_unlocked,
+            )
         self.conversation.show()
 
     def open_today_check_in(self):
@@ -144,6 +158,8 @@ class CalendarWindow:
             else:
                 cell.configure(text="■" if number else "")
                 cell.state(["disabled"])
+        self.refresh_conversation_controls()
+        self.refresh_character_control()
 
     def move_month(self, offset):
         if offset > 0:
@@ -171,8 +187,17 @@ class CalendarWindow:
             for check_in in self.check_in_windows.values():
                 check_in.refresh()
 
+    def refresh_character_control(self):
+        busy = self.pending_action is not None or self.active_action in ("character", "settings")
+        visible = self.status and self.status.character_visible
+        allowed = visible or self.is_today_unlocked()
+        self.character_button.state(["!disabled" if allowed and not busy else "disabled"])
+
     def toggle_character(self):
         visible = not (self.status and self.status.character_visible)
+        if visible and not self.is_today_unlocked():
+            self.refresh_character_control()
+            return
         bounds = window_rect(self.root) if visible else None
 
         def toggle():
@@ -220,9 +245,9 @@ class CalendarWindow:
             self.pending_dock = window_rect(self.root)
 
     def submit(self, action, operation, bounds=None):
-        if self.busy:
+        if self.active_action is not None:
             return False
-        self.busy = True
+        self.active_action = action
 
         def worker():
             try:
@@ -239,9 +264,8 @@ class CalendarWindow:
         except Empty:
             pass
         else:
-            self.busy = False
+            self.active_action = None
             if action in ("character", "settings"):
-                self.character_button.state(["!disabled"])
                 self.settings_button.state(["!disabled"])
             if error is None:
                 self.status = status
@@ -265,6 +289,7 @@ class CalendarWindow:
         self.schedule(30, self.poll_results)
 
     def render_connection(self):
+        self.refresh_character_control()
         if self.status is None:
             self.connection_text.set("LingChat 桥接版未连接")
             self.character_button.configure(text="连接并显示大肥鱼")

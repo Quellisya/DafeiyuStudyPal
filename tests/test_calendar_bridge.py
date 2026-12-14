@@ -1,9 +1,13 @@
+from datetime import date
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event
 from time import monotonic, sleep
 import tkinter as tk
 import unittest
 
 from dafeiyu.calendar import CalendarWindow
+from dafeiyu.check_ins import CheckInStore
 from dafeiyu.lingchat import BridgeStatus, BridgeUnavailable
 
 
@@ -27,6 +31,15 @@ class CalendarWindowTest(unittest.TestCase):
     def setUp(self):
         self.root = tk.Tk()
         self.addCleanup(self.root.destroy)
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "check-ins.sqlite3"
+        self.today = date(2026, 12, 14)
+
+    def calendar_for(self, bridge, *, unlocked=False):
+        if unlocked:
+            CheckInStore(self.path).start(self.today, "问候大肥鱼")
+        return CalendarWindow(self.root, bridge, check_in_path=self.path, today=lambda: self.today)
 
     def wait_for(self, condition):
         deadline = monotonic() + 3
@@ -37,8 +50,24 @@ class CalendarWindowTest(unittest.TestCase):
             sleep(0.01)
         self.fail("The calendar window did not display the expected result")
 
+    def test_a_locked_day_can_find_lingchat_settings_without_revealing_the_role(self):
+        class SettingsBridge(DemoBridge):
+            settings_open = False
+
+            def settings(self):
+                self.settings_open = True
+                return self.status()
+
+        bridge = SettingsBridge()
+        window = self.calendar_for(bridge)
+        self.assertTrue(window.character_button.instate(["disabled"]))
+        window.character_button.invoke()
+        window.settings_button.invoke()
+        self.wait_for(lambda: bridge.settings_open)
+        self.assertFalse(bridge.visible)
+
     def test_can_show_the_character_before_configuring_deepseek(self):
-        window = CalendarWindow(self.root, DemoBridge())
+        window = self.calendar_for(DemoBridge(), unlocked=True)
 
         window.character_button.invoke()
 
@@ -67,7 +96,7 @@ class CalendarWindowTest(unittest.TestCase):
 
         bridge = SlowBridge()
         self.addCleanup(bridge.release_poll.set)
-        window = CalendarWindow(self.root, bridge)
+        window = self.calendar_for(bridge, unlocked=True)
         self.wait_for(bridge.poll_started.is_set)
         window.settings_button.invoke()
         bridge.release_poll.set()
@@ -75,7 +104,7 @@ class CalendarWindowTest(unittest.TestCase):
         self.wait_for(lambda: bridge.settings_opened)
     def test_moving_the_calendar_repositions_the_visible_character(self):
         bridge = DemoBridge()
-        window = CalendarWindow(self.root, bridge)
+        window = self.calendar_for(bridge, unlocked=True)
         self.root.geometry("+100+120")
         self.root.update()
         window.character_button.invoke()
@@ -93,7 +122,7 @@ class CalendarWindowTest(unittest.TestCase):
             def status(self):
                 raise BridgeUnavailable("未连接 LingChat 桥接版，请启动后重试。")
 
-        window = CalendarWindow(self.root, OfflineBridge())
+        window = self.calendar_for(OfflineBridge())
         before = window.month_text.get()
 
         window.character_button.invoke()

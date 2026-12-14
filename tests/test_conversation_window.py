@@ -1,3 +1,5 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 import tkinter as tk
 import unittest
@@ -17,8 +19,12 @@ class ControlledBridge:
     def character(self, **options):
         return self.status()
 
-    def start_turn(self, turn_id, *, text, retry):
+    def start_turn(self, turn_id, *, text=None, instruction=None, retry=False):
         self.status()
+        if instruction is not None and text is None:
+            return BridgeTurn(turn_id, "complete", "complete", (
+                BridgeLine(0, "今天学了什么？", "开心", "played"),
+            ), None, None)
         self.turn_id = turn_id
         return BridgeTurn(turn_id, "running", "pending", (), None, None)
 
@@ -37,7 +43,12 @@ class ConversationWindowTest(unittest.TestCase):
         root = tk.Tk()
         self.addCleanup(root.destroy)
         bridge = ControlledBridge()
-        calendar = CalendarWindow(root, bridge)
+        storage = TemporaryDirectory()
+        self.addCleanup(storage.cleanup)
+        calendar = CalendarWindow(root, bridge, check_in_path=Path(storage.name) / "check-ins.sqlite3")
+        calendar.check_in_button.invoke()
+        check_in = calendar.check_in_windows[calendar.today]
+        self.wait_for(root, lambda: "今天学了什么？" in check_in.transcript.get("1.0", "end"))
         calendar.chat_button.invoke()
         chat = calendar.conversation
         chat.draft.set("你好，大肥鱼")

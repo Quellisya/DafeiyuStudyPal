@@ -3,7 +3,6 @@ from threading import Thread
 from time import sleep
 import tkinter as tk
 from tkinter import ttk
-from uuid import uuid4
 
 from .lingchat import BridgeActionError, BridgeUnavailable
 from .windows import window_rect
@@ -79,26 +78,43 @@ class DialogueWindow:
 
 
 class ConversationWindow(DialogueWindow):
-    def __init__(self, root, bridge):
-        super().__init__(root, bridge, "和大肥鱼聊天")
+    def __init__(self, root, bridge, store, can_chat):
+        super().__init__(root, bridge, "和大肥鱼自由聊天")
+        self.store = store
+        self.can_chat = can_chat
         self.pending = None
-        self.written_lines = set()
+
+    def show(self):
+        self.render()
+        super().show()
+
+    def refresh(self):
+        can_chat = self.can_chat()
+        self.entry.state(["!disabled" if can_chat and not self.pending else "disabled"])
+        self.send_button.state(["!disabled" if can_chat and not self.sending else "disabled"])
+        self.send_button.configure(text="重试" if self.pending and not self.sending else "发送")
 
     def send(self):
-        if self.sending:
+        if self.sending or not self.can_chat():
             return
-        text = self.draft.get().strip()
-        retry = self.pending is not None
+        self.render()
+        pending = self.pending
+        retry = pending is not None
         if not retry:
+            text = self.draft.get().strip()
             if not text:
                 return
-            self.pending = (uuid4().hex, text)
+            if len(text) > 8_000:
+                self.status.set("一次最多发送 8000 个字符。")
+                return
+            pending = self.store.add_message(text)
+            if pending is None:
+                self.render()
+                return
             self.draft.set("")
-            self.written_lines.clear()
-            self.append(f"你  {text}")
-        turn_id, text = self.pending
+
         self.sending = True
-        self.send_button.state(["disabled"])
+        self.render()
         self.status.set("正在等待大肥鱼回复…")
         bounds = window_rect(self.root)
         bridge = self.bridge
@@ -106,8 +122,10 @@ class ConversationWindow(DialogueWindow):
 
         def run():
             try:
-                follow_turn(bridge, turn_id, report, prepare=lambda: show_role(bridge, bounds),
-                            text=text, retry=retry)
+                follow_turn(
+                    bridge, pending.turn_id, report, prepare=lambda: show_role(bridge, bounds),
+                    text=pending.text, retry=retry,
+                )
             except (BridgeUnavailable, BridgeActionError) as error:
                 report(error)
 
@@ -123,35 +141,41 @@ class ConversationWindow(DialogueWindow):
                 self.schedule_poll()
                 return
             if isinstance(result, Exception):
-                self.finish(str(result), retry=True)
+                self.finish(str(result))
                 return
 
-            for line in result.lines:
-                if line.index not in self.written_lines:
-                    self.append(f"大肥鱼  [{line.emotion}] {line.text}")
-                    self.written_lines.add(line.index)
+            self.store.save_snapshot(result)
             if result.finished:
                 if result.state == "failed":
-                    self.finish(result.error or "大肥鱼未能回复，请重试。", retry=True)
+                    self.finish(result.error or "大肥鱼未能回复，请重试。")
                 elif result.presentation == "failed":
                     self.finish("已收到回复。角色窗未能完成演出。")
                 else:
                     missing = sum(line.voice == "unavailable" for line in result.lines)
-                    self.finish("语音不可用，文字和表情已显示。" if missing == len(result.lines)
+                    self.finish("语音不可用，文字和表情已显示。" if missing and missing == len(result.lines)
                                 else "部分台词无配音。" if missing else "已回复。")
             elif result.lines:
                 self.status.set("大肥鱼正在说话…")
+                self.render()
 
-    def finish(self, message, *, retry=False):
+    def finish(self, message):
         self.status.set(message)
         self.sending = False
-        self.send_button.configure(text="重试" if retry else "发送")
-        self.send_button.state(["!disabled"])
-        if not retry:
-            self.pending = None
+        self.render()
 
-    def append(self, text):
-        self.transcript.configure(state="normal")
-        self.transcript.insert("end", f"{text}\n\n")
-        self.transcript.configure(state="disabled")
-        self.transcript.see("end")
+    def render(self):
+        history = self.store.history()
+        self.pending = history[-1] if history and not history[-1].complete else None
+        messages = []
+        for turn in history:
+            messages.append(f"你  {turn.text}")
+            for line in turn.lines:
+                messages.append(f"大肥鱼  [{line.emotion}] {line.text}")
+        rendered = "\n\n".join(messages)
+        if rendered != self.transcript.get("1.0", "end-1c"):
+            self.transcript.configure(state="normal")
+            self.transcript.delete("1.0", "end")
+            self.transcript.insert("1.0", rendered)
+            self.transcript.configure(state="disabled")
+            self.transcript.see("end")
+        self.refresh()
