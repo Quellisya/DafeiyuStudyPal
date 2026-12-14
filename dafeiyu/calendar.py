@@ -1,0 +1,211 @@
+import calendar
+from datetime import date, timedelta
+from queue import Empty, Queue
+import threading
+import tkinter as tk
+from tkinter import ttk
+
+from .lingchat import BridgeActionError, BridgeUnavailable
+from .windows import window_rect
+
+
+class CalendarWindow:
+    """The floating calendar and its LingChat controls."""
+
+    def __init__(self, root, bridge):
+        self.root = root
+        self.bridge = bridge
+        self.today = date.today()
+        self.month = self.today.replace(day=1)
+        self.status = None
+        self.busy = False
+        self.connection_text = tk.StringVar(root, "正在查找 LingChat 桥接版…")
+        self.action_text = tk.StringVar(root)
+        self.month_text = tk.StringVar(root)
+        self.results = Queue()
+        self.timers = {}
+        self.pending_action = None
+        self.pending_dock = None
+        self.last_dock = None
+
+        root.title("大肥鱼也要学习？")
+        root.attributes("-topmost", True)
+        root.resizable(False, False)
+        self.build()
+        self.render_month()
+        root.bind("<Configure>", self.schedule_dock)
+        root.bind("<Destroy>", self.cancel_timers)
+        self.schedule(30, self.poll_results)
+        self.schedule(60, self.refresh_connection)
+        self.schedule(15_000, self.refresh_date)
+
+    def schedule(self, delay, callback):
+        self.timers[callback] = self.root.after(delay, callback)
+
+    def cancel_timers(self, event):
+        if event.widget is self.root:
+            for timer in self.timers.values():
+                self.root.after_cancel(timer)
+            self.timers.clear()
+
+    def build(self):
+        body = ttk.Frame(self.root, padding=12)
+        body.grid(sticky="nsew")
+        header = ttk.Frame(body)
+        header.grid(sticky="ew", pady=(0, 8))
+        header.columnconfigure(1, weight=1)
+        ttk.Button(header, text="‹", width=3, command=lambda: self.move_month(-1)).grid(row=0, column=0)
+        ttk.Label(header, textvariable=self.month_text, anchor="center").grid(row=0, column=1, sticky="ew")
+        self.next_month_button = ttk.Button(header, text="›", width=3, command=lambda: self.move_month(1))
+        self.next_month_button.grid(row=0, column=2)
+        ttk.Button(header, text="今天", width=5, command=self.show_today).grid(row=0, column=3, padx=(5, 0))
+
+        grid = ttk.Frame(body)
+        grid.grid(sticky="ew")
+        self.days = []
+        for column, weekday in enumerate("一二三四五六日"):
+            grid.columnconfigure(column, weight=1, uniform="days")
+            ttk.Label(grid, text=weekday, anchor="center").grid(row=0, column=column, sticky="ew")
+        for index in range(42):
+            day = ttk.Label(grid, width=5, anchor="center", padding=(0, 5))
+            day.grid(row=index // 7 + 1, column=index % 7, sticky="ew")
+            self.days.append(day)
+
+        ttk.Separator(body).grid(sticky="ew", pady=8)
+        ttk.Label(body, textvariable=self.connection_text, wraplength=310).grid(sticky="w")
+        actions = ttk.Frame(body)
+        actions.grid(sticky="ew", pady=(7, 0))
+        self.character_button = ttk.Button(actions, text="连接并显示大肥鱼", command=self.toggle_character)
+        self.character_button.pack(side="left")
+        self.settings_button = ttk.Button(actions, text="LingChat 设置", command=self.open_settings)
+        self.settings_button.pack(side="left", padx=(6, 0))
+        ttk.Label(body, textvariable=self.action_text, wraplength=310).grid(sticky="w", pady=(5, 0))
+
+    def render_month(self):
+        self.month_text.set(f"{self.month:%Y 年 %m 月}")
+        weeks = calendar.Calendar().monthdayscalendar(self.month.year, self.month.month)
+        numbers = [day for week in weeks for day in week]
+        for index, cell in enumerate(self.days):
+            day = numbers[index] if index < len(numbers) else 0
+            today = self.month == self.today.replace(day=1) and day == self.today.day
+            cell.configure(text=str(day) if day else "", foreground="#137164" if today else "")
+
+    def move_month(self, offset):
+        if offset > 0:
+            self.month = (self.month.replace(day=28) + timedelta(days=4)).replace(day=1)
+        else:
+            self.month = (self.month - timedelta(days=1)).replace(day=1)
+        self.render_month()
+
+    def show_today(self):
+        self.today = date.today()
+        self.month = self.today.replace(day=1)
+        self.render_month()
+
+    def refresh_date(self):
+        current = date.today()
+        if self.today != current:
+            self.today = current
+            self.render_month()
+        self.schedule(15_000, self.refresh_date)
+
+    def toggle_character(self):
+        visible = not (self.status and self.status.character_visible)
+        bounds = window_rect(self.root) if visible else None
+
+        def toggle():
+            if visible:
+                self.ensure_connection()
+            return self.bridge.character(visible=visible, calendar=bounds)
+
+        self.queue_action("character", toggle, "正在连接…", bounds)
+
+    def open_settings(self):
+        def open_settings():
+            self.ensure_connection()
+            return self.bridge.settings()
+
+        self.queue_action("settings", open_settings, "正在打开设置…")
+
+    def queue_action(self, action, operation, message, bounds=None):
+        self.pending_action = (action, operation, bounds)
+        self.action_text.set(message)
+        self.character_button.state(["disabled"])
+        self.settings_button.state(["disabled"])
+        self.start_pending_action()
+
+    def start_pending_action(self):
+        if self.pending_action and self.submit(*self.pending_action):
+            self.pending_action = None
+
+    def ensure_connection(self):
+        connect = getattr(self.bridge, "connect", self.bridge.status)
+        connect()
+
+    def refresh_connection(self):
+        self.submit("status", self.bridge.status)
+        self.schedule(2_000, self.refresh_connection)
+
+    def schedule_dock(self, event):
+        if event.widget is self.root:
+            self.pending_dock = window_rect(self.root)
+
+    def submit(self, action, operation, bounds=None):
+        if self.busy:
+            return False
+        self.busy = True
+
+        def worker():
+            try:
+                self.results.put((action, bounds, operation(), None))
+            except (BridgeUnavailable, BridgeActionError) as error:
+                self.results.put((action, bounds, None, error))
+
+        threading.Thread(target=worker, daemon=True).start()
+        return True
+
+    def poll_results(self):
+        try:
+            action, bounds, status, error = self.results.get_nowait()
+        except Empty:
+            pass
+        else:
+            self.busy = False
+            if action in ("character", "settings"):
+                self.character_button.state(["!disabled"])
+                self.settings_button.state(["!disabled"])
+            if error is None:
+                self.status = status
+                if action in ("character", "settings"):
+                    self.action_text.set("")
+                if bounds is not None:
+                    self.last_dock = bounds
+            elif isinstance(error, BridgeUnavailable):
+                self.status = None
+                self.last_dock = None
+                if action in ("character", "settings"):
+                    self.action_text.set(str(error))
+            else:
+                self.action_text.set(str(error))
+            self.render_connection()
+
+        self.start_pending_action()
+        bounds = self.pending_dock
+        if self.status and self.status.character_visible and bounds and bounds != self.last_dock:
+            self.submit("dock", lambda: self.bridge.character(calendar=bounds), bounds)
+        self.schedule(30, self.poll_results)
+
+    def render_connection(self):
+        if self.status is None:
+            self.connection_text.set("LingChat 桥接版未连接")
+            self.character_button.configure(text="连接并显示大肥鱼")
+            return
+        if self.status.character_visible:
+            state = "已显示大肥鱼"
+            self.character_button.configure(text="隐藏大肥鱼")
+        else:
+            state = "LingChat 已连接" if self.status.character_ready else "LingChat 已连接，角色未就绪"
+            self.character_button.configure(text="显示大肥鱼")
+        if not self.status.model_configured:
+            state += " · 待配置 DeepSeek"
+        self.connection_text.set(state)
