@@ -1,0 +1,391 @@
+--- a/src-tauri/tauri.conf.json
++++ b/src-tauri/tauri.conf.json
+@@ -1,8 +1,8 @@
+ {
+   "$schema": "https://schema.tauri.app/config/2",
+-  "productName": "LingChat",
++  "productName": "LingChat Bridge",
+   "version": "0.5.2",
+-  "identifier": "com.noiq.ling-chat",
++  "identifier": "com.quellisya.dafeiyu-lingchat",
+   "build": {
+     "beforeDevCommand": "pnpm dev",
+     "devUrl": "http://localhost:1420",
+@@ -13,7 +13,8 @@
+     "macOSPrivateApi": true,
+     "windows": [
+       {
+-        "title": "LingChat",
++        "title": "LingChat Bridge",
++        "visible": false,
+         "width": 1500,
+         "height": 800,
+         "transparent": true,
+@@ -28,15 +29,6 @@
+       }
+     }
+   },
+-  "plugins": {
+-    "updater": {
+-      "endpoints": ["https://github.com/SlimeBoyOwO/LingChat/releases/latest/download/latest.json"],
+-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDk1NzE1Q0FDQUE5RDFBMjkKUldRcEdwMnFyRnh4bFJJOEVCMlJaQS93TWgzUUo5REUybUNBT083MHhxbVhla3BWZEw3TzhPOTcK",
+-      "windows": {
+-        "installMode": "passive"
+-      }
+-    }
+-  },
+   "bundle": {
+     "active": true,
+     "targets": ["nsis", "dmg", "deb", "appimage"],
+@@ -48,11 +40,11 @@
+       "icons/icon.ico",
+       "icons/icon.png"
+     ],
+-    "createUpdaterArtifacts": true,
++    "createUpdaterArtifacts": false,
+     "resources": {
+-      ".bundled_resources/game_data/": "data/.official/game_data/",
+-      ".bundled_resources/third_party/": "data/third_party/",
+-      ".bundled_resources/data_manifest.json": "data/.official/data_manifest.json"
++      ".bundled_resources/game_data/": "dafeiyu-data/.official/game_data/",
++      ".bundled_resources/third_party/": "dafeiyu-data/third_party/",
++      ".bundled_resources/data_manifest.json": "dafeiyu-data/.official/data_manifest.json"
+     }
+   }
+ }
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -4,6 +4,7 @@
+ mod api;
+ mod cast;
+ mod config;
++mod dafeiyu_bridge;
+ mod db;
+ mod init;
+ mod lan_sync;
+@@ -286,12 +287,12 @@
+ 
+     // 桌面端额外插件
+     #[cfg(desktop)]
+-    let builder = builder
+-        .plugin(tauri_plugin_updater::Builder::new().build())
+-        .plugin(tauri_plugin_process::init());
++    let builder = builder.plugin(tauri_plugin_process::init());
+ 
+     builder
+         .setup(move |app| {
++            app.manage(dafeiyu_bridge::lock_profile(app.handle())?);
++            app.manage(dafeiyu_bridge::Presentation::default());
+             // 设置日志桥接的应用句柄
+             utils::log_bridge::set_app_handle(app.handle().clone());
+ 
+@@ -432,28 +433,6 @@
+                 manager
+             };
+ 
+-            // 创建主动系统
+-            let proactive = std::sync::Arc::new(tokio::sync::Mutex::new(
+-                ai_service::proactive_system::ProactiveSystem::new(
+-                    app.handle().clone(),
+-                    db.clone(),
+-                    ai_service.clone(),
+-                    ChatComponents {
+-                        llm: chat.llm.clone(),
+-                        processor: chat.processor.clone(),
+-                        translator: chat.translator.clone(),
+-                    },
+-                    tool_registry.clone(),
+-                    generation_lock.clone(),
+-                ),
+-            ));
+-
+-            // 在 Tauri 运行时上启动主动系统循环
+-            let proactive_clone = proactive.clone();
+-            tauri::async_runtime::spawn(async move {
+-                ai_service::proactive_system::ProactiveSystem::start(proactive_clone).await;
+-            });
+-
+             // 创建成就管理器
+             let achievement_manager = std::sync::Arc::new(tokio::sync::Mutex::new(
+                 achievements::manager::AchievementManager::new(&api::data_dir()),
+@@ -503,7 +482,7 @@
+                     tool_registry,
+                     tool_settings,
+                     plugin_manager,
+-                    proactive_system: Some(proactive),
++                    proactive_system: None,
+                     achievement_manager,
+                     screen_analyzer,
+                     screenshot_capture,
+@@ -669,10 +648,21 @@
+                 });
+             }
+ 
++            let bridge_app = app.handle().clone();
++            tauri::async_runtime::spawn(async move {
++                if let Err(error) = dafeiyu_bridge::serve(bridge_app).await {
++                    tracing::error!("Dafeiyu bridge listener: {error:#}");
++                }
++            });
++
+             Ok(())
+         })
+         // 注册所有 API 命令
+         .invoke_handler(tauri::generate_handler![
++            dafeiyu_bridge::bridge_load_session,
++            dafeiyu_bridge::bridge_pet_ready,
++            dafeiyu_bridge::bridge_open_settings,
++            dafeiyu_bridge::bridge_close,
+             utils::log_bridge::get_log_history,
+             utils::log_bridge::open_log_window,
+             utils::log_bridge::is_log_window_open,
+--- a/src-tauri/capabilities/desktop.json
++++ b/src-tauri/capabilities/desktop.json
+@@ -5,9 +5,6 @@
+   "windows": ["main", "settings"],
+   "platforms": ["windows", "linux", "macOS"],
+   "permissions": [
+-    "updater:default",
+-    "updater:allow-check",
+-    "updater:allow-download-and-install",
+     "process:allow-restart"
+   ]
+ }
+--- a/src-tauri/src/init/static_copy.rs
++++ b/src-tauri/src/init/static_copy.rs
+@@ -60,14 +60,14 @@
+         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+             .parent()
+             .unwrap()
+-            .join("data")
++            .join("dafeiyu-data")
+     } else {
+         // 桌面端便携发布：data 目录放在 exe 旁边
+         std::env::current_exe()
+             .unwrap()
+             .parent()
+             .unwrap()
+-            .join("data")
++            .join("dafeiyu-data")
+     }
+ }
+ 
+--- a/src-tauri/src/ai_service/game_system/auto_save.rs
++++ b/src-tauri/src/ai_service/game_system/auto_save.rs
+@@ -14,7 +14,7 @@
+ use crate::db::entities::line::LineAttribute;
+ use crate::db::managers::save_repo::SaveRepo;
+ 
+-const AUTO_SAVE_PREFIX: &str = "自动存档";
++const AUTO_SAVE_PREFIX: &str = crate::dafeiyu_bridge::SAVE_TITLE;
+ const EXIT_SAVE_TIMEOUT_SECS: u64 = 5;
+ 
+ /// 一行是否属于「真实对话」——玩家发言或角色回复。
+--- a/src/App.vue
++++ b/src/App.vue
+@@ -16,7 +16,7 @@
+ 
+ <script setup lang="ts">
+   import { onMounted, onUnmounted, watch } from "vue";
+-  import { useRoute } from "vue-router";
++  import { useRoute, useRouter } from "vue-router";
+   import { getCurrentWindow } from "@tauri-apps/api/window";
+   import { listen } from "@tauri-apps/api/event";
+   import { invoke } from "@tauri-apps/api/core";
+@@ -27,6 +27,9 @@
+   import AppDialog from "./components/ui/AppDialog.vue";
+   import { initUIStore, useUIStore } from "./stores/modules/ui/ui";
+   import { useGameStore } from "./stores/modules/game";
++  import { applyWebInitData } from "./stores/modules/game/actions";
++  import type { WebInitData } from "./api/services/game-info";
++  import { eventQueue } from "./core/events/event-queue";
+   import { i18n } from "./locales";
+   import { useSettingsStore } from "./stores/modules/settings";
+   import { useLlmProvidersStore } from "./stores/modules/llm-providers";
+@@ -257,6 +260,7 @@
+ 
+   // 仅主窗口挂载全局弹窗（通知/成就/对话确认），日志窗口等复用 App.vue 的窗口不弹
+   const isMainWindow = getCurrentWindow().label === "main";
++  const router = useRouter();
+ 
+   // ASR 全局初始化（仅主窗口一次）：auto_listen 能量监测门控 + 事件监听。
+   // useAsrInput 状态是模块级单例，GameDialog / ChatInput（桌宠）的 mic 按钮
+@@ -302,6 +306,18 @@
+   onMounted(async () => {
+     // 初始化 UI Store（加载角色 tips）
+     initUIStore();
++
++    if (isMainWindow) {
++      try {
++        const session = await invoke<WebInitData>("bridge_load_session");
++        applyWebInitData(useGameStore(), session);
++        uiStore.autoMode = true;
++        eventQueue.resume();
++        await router.replace("/pet");
++      } catch (error) {
++        await invoke("bridge_pet_ready", { error: String(error) });
++      }
++    }
+ 
+     // 启动时自动弹出独立日志窗口（仅主窗口触发，开关在日志页设置）
+     if (
+--- a/src/router/index.ts
++++ b/src/router/index.ts
+@@ -7,6 +7,7 @@
+ const ComapionMode = () => import("../components/views/CompanionMode.vue");
+ const MainMenu = () => import("../components/views/MainMenu.vue");
+ const PetMode = () => import("../components/views/PetMode.vue");
++const BridgeSettings = () => import("../components/views/BridgeSettings.vue");
+ const Second = () => import("../components/views/Second.vue");
+ const LogWindow = () => import("../components/views/LogWindow.vue");
+ const CastWindow = () => import("../components/views/CastWindow.vue");
+@@ -32,6 +33,10 @@
+     path: "/credit",
+     name: "Credits",
+     component: Credits,
++  },
++  {
++    path: "/bridge-settings",
++    component: BridgeSettings,
+   },
+   {
+     path: "/pet",
+--- a/src/components/views/PetMode.vue
++++ b/src/components/views/PetMode.vue
+@@ -57,11 +57,8 @@
+   import { useSettingsStore } from "@/stores/modules/settings";
+   import { useUIStore } from "@/stores/modules/ui/ui";
+   import { invoke } from "@tauri-apps/api/core";
+-  import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
+   import { getCurrentWindow } from "@tauri-apps/api/window";
+   import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+-  import { useI18n } from "vue-i18n";
+-  import { useRouter } from "vue-router";
+   import { useFileDrop } from "../pet/useFileDrop";
+ 
+   import ChatInput from "../pet/ChatInput.vue";
+@@ -71,8 +68,6 @@
+   import PetNotification from "../pet/PetNotification.vue";
+   import { BASE_AVATAR_SIZE, CHAT_BASE_H, DIALOG_MAX_BASE } from "../pet/constants";
+ 
+-  const { t } = useI18n();
+-  const router = useRouter();
+   const gameStore = useGameStore();
+   const settingsStore = useSettingsStore();
+   const uiStore = useUIStore();
+@@ -105,13 +100,9 @@
+     return { width: S, height: S + dialogH + chatH };
+   };
+ 
+-  const applyWindowLayout = async () => {
+-    try {
+-      const scale = settingsStore.pet?.scale || 1.0;
+-      await invoke("set_pet_mode", { enable: true, scale });
+-    } catch (error) {
+-      console.error("调整窗口布局失败:", error);
+-    }
++  const applyWindowLayout = () => {
++    const scale = settingsStore.pet?.scale || 1.0;
++    return invoke("set_pet_mode", { enable: true, scale });
+   };
+ 
+   let hitTestInterval: number | undefined;
+@@ -127,7 +118,7 @@
+       const scale = Number(event.payload?.scale);
+       if (!Number.isNaN(scale)) {
+         settingsStore.pet.scale = scale;
+-        void applyWindowLayout();
++        void applyWindowLayout().catch(console.error);
+       }
+     });
+ 
+@@ -159,8 +150,13 @@
+     document.body.style.backgroundColor = "transparent";
+     document.documentElement.style.backgroundColor = "transparent";
+ 
+-    // 1. 初始化窗口为桌宠尺寸
+-    await applyWindowLayout();
++    // Report readiness after the existing transparent window layout is applied.
++    try {
++      await applyWindowLayout();
++      await invoke("bridge_pet_ready");
++    } catch (error) {
++      await invoke("bridge_pet_ready", { error: String(error) });
++    }
+ 
+     // 2. 启动 100ms 一次的 solid bounds 测试
+     hitTestInterval = window.setInterval(() => {
+@@ -203,7 +199,7 @@
+   watch(
+     () => settingsStore.pet?.scale,
+     () => {
+-      void applyWindowLayout();
++      void applyWindowLayout().catch(console.error);
+     }
+   );
+ 
+@@ -260,37 +256,7 @@
+     resetInteraction();
+   };
+ 
+-  const handleOpenSettings = async () => {
+-    try {
+-      const existing = await WebviewWindow.getByLabel("settings");
+-      if (existing) {
+-        await existing.setFocus();
+-        return;
+-      }
+-
+-      const webview = new WebviewWindow("settings", {
+-        url: "/second",
+-        title: t("views.petMode.settingsWindowTitle"),
+-        width: 1200,
+-        height: 800,
+-        resizable: true,
+-        shadow: false,
+-        decorations: false,
+-        transparent: true,
+-        alwaysOnTop: false,
+-      });
+-
+-      webview.once("tauri://created", () => {
+-        console.log("桌宠轻量设置窗口创建成功");
+-      });
+-
+-      webview.once("tauri://error", (e) => {
+-        console.error("创建桌宠轻量设置窗口失败:", e);
+-      });
+-    } catch (error) {
+-      console.error("打开设置窗口时出错:", error);
+-    }
+-  };
++  const handleOpenSettings = () => invoke("bridge_open_settings").catch(console.error);
+ 
+   // 自动打字/对话逻辑
+   let timerId: any = null;
+@@ -357,24 +323,7 @@
+     uiStore.autoMode = !uiStore.autoMode;
+   };
+ 
+-  const handleExitPetMode = async () => {
+-    // 关闭设置窗口（如果打开的话）
+-    try {
+-      const settingsWindow = await WebviewWindow.getByLabel("settings");
+-      if (settingsWindow) {
+-        await settingsWindow.close();
+-      }
+-    } catch {
+-      // 窗口不存在，忽略
+-    }
+-
+-    // 退出时清除 solid region，防止残留
+-    await invoke("update_solid_regions", { rects: [] });
+-    // 1. 关闭桌宠窗口特性，恢复 1500x800 的正常主窗口
+-    await invoke("set_pet_mode", { enable: false });
+-    // 2. 路由导航回聊天主页面
+-    router.push("/chat");
+-  };
++  const handleExitPetMode = () => getCurrentWindow().hide().catch(console.error);
+ </script>
+ 
+ <style scoped>
