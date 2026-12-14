@@ -4,7 +4,7 @@ from threading import Event, Thread
 import tkinter as tk
 from tkinter import ttk
 
-from .conversation import follow_background_turn
+from .conversation import follow_snapshot
 from .diary import WORK_STATUS, diary_instruction
 from .lingchat import BridgeActionError, BridgeUnavailable
 
@@ -68,15 +68,10 @@ class DiaryWindow(tk.Toplevel):
 
         def run():
             try:
-                request, new = diary, False
-                if request is None:
-                    work = work_sources.day_summary(day)
-                    request, new = store.start(day, diary_instruction(check_in, work), work.status)
-                if request.text is None:
-                    save_diary(bridge, store, day, request, closed, retry=not new)
+                save_diary(bridge, store, work_sources, check_in, closed)
             except (BridgeUnavailable, BridgeActionError) as error:
                 report(str(error))
-            except sqlite3.Error:
+            except (OSError, sqlite3.Error):
                 report("无法保存日记，请重试。")
             else:
                 report("")
@@ -128,7 +123,23 @@ class DiaryWindow(tk.Toplevel):
         self.status.set(status)
 
 
-def save_diary(bridge, store, day, request, closed, *, retry):
+def save_diary(bridge, store, work_sources, check_in, closed):
+    day = check_in.day
+
+    def stage(authorization, replace_id=None):
+        work = authorization.day_summary(day)
+        return store.stage(
+            day, diary_instruction(check_in, work), work.status, authorization.active.values(),
+            replace_id=replace_id,
+        )
+
+    with work_sources.locked():
+        request = store.get(day)
+        if request is None:
+            request = stage(work_sources.authorization())
+        if request.text is not None or closed.is_set():
+            return
+
     connect = getattr(bridge, "connect", bridge.status)
     connect()
 
@@ -140,6 +151,45 @@ def save_diary(bridge, store, day, request, closed, *, retry):
             raise BridgeActionError(snapshot.error or "大肥鱼未能写好日记，请重试。")
         store.complete(day, snapshot.turn_id, result)
 
-    follow_background_turn(
-        bridge, request.turn_id, on_update, closed, instruction=request.instruction, retry=retry,
-    )
+    while not closed.is_set():
+        try:
+            with work_sources.locked():
+                request = store.get(day)
+                if request.text is not None or closed.is_set():
+                    return
+                snapshot = _diary_receipt(bridge, request.turn_id)
+                if snapshot is None or snapshot.state == "failed":
+                    authorization = work_sources.authorization()
+                    if request.work_grants is None:
+                        # Legacy requests lack source provenance. A receipt can be
+                        # recovered, but only source-free inputs can be resent.
+                        can_send = request.work_status == "not_configured"
+                    else:
+                        can_send = set(request.work_grants).issubset(authorization.active.values())
+                    if not can_send:
+                        request = stage(authorization, request.turn_id)
+                        if request.text is not None:
+                            return
+                        snapshot = None
+                    if closed.is_set():
+                        return
+                    # Keep consent valid through every POST, including retries after busy.
+                    snapshot = bridge.start_turn(
+                        request.turn_id, instruction=request.instruction, background=True, retry=snapshot is not None,
+                    )
+        except BridgeActionError as error:
+            if error.code != "busy":
+                raise
+            closed.wait(0.25)
+        else:
+            follow_snapshot(bridge, snapshot, on_update, closed)
+            return
+
+
+def _diary_receipt(bridge, turn_id):
+    try:
+        return bridge.turn(turn_id)
+    except BridgeActionError as error:
+        if error.code != "unknown_turn":
+            raise
+        return None

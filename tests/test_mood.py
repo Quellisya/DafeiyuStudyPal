@@ -55,7 +55,8 @@ class MoodBridge:
     def turn(self, turn_id, *, after=-1):
         self.status()
         with self.background_lock:
-            assert self.background_turn is not None and self.background_turn.turn_id == turn_id
+            if self.background_turn is None or self.background_turn.turn_id != turn_id:
+                raise BridgeActionError("找不到这次对话。", code="unknown_turn")
             if not self.release_background.is_set():
                 return BridgeTurn(turn_id, "running", "pending", (), None, None)
             receipt = self.background_turn

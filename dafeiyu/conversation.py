@@ -1,6 +1,6 @@
 from queue import Empty, Queue
-from threading import Thread
-from time import sleep
+import sqlite3
+from threading import Event, Thread
 import tkinter as tk
 from tkinter import ttk
 
@@ -8,31 +8,37 @@ from .lingchat import BridgeActionError, BridgeUnavailable
 from .windows import window_rect
 
 
-def follow_turn(bridge, turn_id, on_update, *, prepare=None, closed=None, **request):
+def follow_turn(bridge, turn_id, on_update, *, closed, prepare=None, wait_for_slot=False,
+                can_start=lambda: True, **request):
     """Follow a turn on a worker, reporting each snapshot to the caller."""
+    if closed.is_set() or not can_start():
+        return False
     if prepare is not None:
         prepare()
-    snapshot = bridge.start_turn(turn_id, **request)
-    on_update(snapshot)
-    while not snapshot.finished:
-        if closed is None:
-            sleep(0.25)
-        elif closed.wait(0.25):
-            return
-        snapshot = bridge.turn(turn_id)
+    while not closed.is_set() and can_start():
+        try:
+            snapshot = bridge.start_turn(turn_id, **request)
+            break
+        except BridgeActionError as error:
+            if error.code != "busy" or not wait_for_slot:
+                raise
+            closed.wait(0.25)
+    else:
+        return False
+    follow_snapshot(bridge, snapshot, on_update, closed)
+    return True
+
+
+def follow_snapshot(bridge, snapshot, on_update, closed):
+    while not closed.is_set():
         on_update(snapshot)
+        if snapshot.finished or closed.wait(0.25):
+            return
+        snapshot = bridge.turn(snapshot.turn_id)
 
 
 def follow_background_turn(bridge, turn_id, on_update, closed, **request):
-    # The bridge runs one turn at a time, including an in-progress chat reply.
-    while not closed.is_set():
-        try:
-            follow_turn(bridge, turn_id, on_update, closed=closed, background=True, **request)
-            return
-        except BridgeActionError as error:
-            if error.code != "busy":
-                raise
-            closed.wait(0.25)
+    follow_turn(bridge, turn_id, on_update, closed=closed, wait_for_slot=True, background=True, **request)
 
 
 def show_role(bridge, bounds):
@@ -75,6 +81,7 @@ class DialogueWindow:
         self.send_button.grid(row=0, column=1, padx=(6, 0))
 
         self.results = Queue()
+        self.request_closed = Event()
         self.sending = False
         self.poll_timer = None
 
@@ -87,7 +94,19 @@ class DialogueWindow:
         self.poll_timer = self.window.after(30, self.poll)
 
     def cancel_poll(self, event):
-        if event.widget is self.window and self.poll_timer is not None:
+        if event.widget is self.window:
+            self.stop_request()
+
+    def start_request(self):
+        self.results = Queue()
+        self.request_closed = Event()
+        self.sending = True
+        return self.results.put, self.request_closed
+
+    def stop_request(self):
+        self.request_closed.set()
+        self.sending = False
+        if self.poll_timer is not None:
             self.window.after_cancel(self.poll_timer)
             self.poll_timer = None
 
@@ -128,18 +147,17 @@ class ConversationWindow(DialogueWindow):
                 return
             self.draft.set("")
 
-        self.sending = True
+        report, closed = self.start_request()
         self.render()
         self.status.set("正在等待大肥鱼回复…")
         bounds = window_rect(self.root)
         bridge = self.bridge
-        report = self.results.put
 
         def run():
             try:
                 follow_turn(
                     bridge, pending.turn_id, report, prepare=lambda: show_role(bridge, bounds),
-                    text=pending.text, retry=retry,
+                    text=pending.text, retry=retry, closed=closed,
                 )
             except (BridgeUnavailable, BridgeActionError) as error:
                 report(error)
@@ -159,7 +177,11 @@ class ConversationWindow(DialogueWindow):
                 self.finish(str(result))
                 return
 
-            self.store.save_snapshot(result)
+            try:
+                self.store.save_snapshot(result)
+            except sqlite3.Error:
+                self.finish("无法保存聊天记录，请重试。")
+                return
             if result.finished:
                 if result.state == "failed":
                     self.finish(result.error or "大肥鱼未能回复，请重试。")
@@ -175,7 +197,7 @@ class ConversationWindow(DialogueWindow):
 
     def finish(self, message):
         self.status.set(message)
-        self.sending = False
+        self.stop_request()
         self.render()
 
     def render(self):
