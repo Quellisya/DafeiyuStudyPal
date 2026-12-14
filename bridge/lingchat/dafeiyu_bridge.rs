@@ -117,7 +117,13 @@ pub async fn bridge_pet_ready(app: AppHandle, error: Option<String>) {
         tracing::error!("Dafeiyu pet initialization failed: {error}");
     }
     *app.state::<Presentation>().ready.lock().await = Some(
-        error.map_or(Ok(()), |_| Err("大肥鱼未能加载。请检查桥接版的 DeepSeek 角色资源。".into())),
+        error.map_or_else(
+            || {
+                let window = app.get_webview_window("main").ok_or("找不到大肥鱼的角色窗。")?;
+                window.set_focusable(false).map_err(|error| error.to_string())
+            },
+            |_| Err("大肥鱼未能加载。请检查桥接版的 DeepSeek 角色资源。".into()),
+        ),
     );
 }
 
@@ -139,7 +145,7 @@ pub async fn bridge_open_settings(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub fn bridge_hide_character(app: AppHandle) -> Result<(), String> {
     let window = app.get_webview_window("main").ok_or("找不到大肥鱼的角色窗。")?;
-    hide(&window)
+    window.hide().map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -216,12 +222,19 @@ async fn character(State(app): State<AppHandle>, Json(request): Json<CharacterRe
     }
 
     let operation = if request.visible == Some(false) {
-        hide(&window)
+        window.hide().map_err(|error| error.to_string())
     } else if let Some(rect) = request.calendar {
         if rect.left >= rect.right || rect.top >= rect.bottom {
             return failure(StatusCode::BAD_REQUEST, "日历窗口位置无效。");
         }
-        dock(&window, rect, request.visible == Some(true))
+        dock(&window, rect).and_then(|()| {
+            if request.visible == Some(true) {
+                // Cursor hit testing updates Tao's window flags. Set visibility
+                // through Tao as well, so those updates keep the pet visible.
+                window.show().map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        })
     } else if request.visible == Some(true) {
         return failure(StatusCode::BAD_REQUEST, "显示大肥鱼需要日历窗口位置。");
     } else {
@@ -235,10 +248,10 @@ async fn character(State(app): State<AppHandle>, Json(request): Json<CharacterRe
 }
 
 #[cfg(target_os = "windows")]
-fn dock(window: &tauri::WebviewWindow, rect: CalendarRect, show: bool) -> Result<(), String> {
+fn dock(window: &tauri::WebviewWindow, rect: CalendarRect) -> Result<(), String> {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
-        HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos,
+        HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE, SetWindowPos,
     };
 
     let x = (f64::from(rect.left) + f64::from(rect.right)) * 0.5;
@@ -267,36 +280,12 @@ fn dock(window: &tauri::WebviewWindow, rect: CalendarRect, show: bool) -> Result
     let x = preferred.clamp(left, left.max(right - width)) as i32;
     let y = i64::from(rect.top).clamp(top, top.max(bottom - height)) as i32;
     let handle = window.hwnd().map_err(|err| err.to_string())?;
-    let mut flags = SWP_NOACTIVATE | SWP_NOSIZE;
-    if show {
-        flags |= SWP_SHOWWINDOW;
-    }
-    unsafe { SetWindowPos(HWND(handle.0), Some(HWND_TOPMOST), x, y, 0, 0, flags) }
-        .map_err(|err| err.to_string())
-}
-
-#[cfg(not(target_os = "windows"))]
-fn dock(_: &tauri::WebviewWindow, _: CalendarRect, _: bool) -> Result<(), String> {
-    Err("桥接版角色窗需要 Windows。".into())
-}
-
-#[cfg(target_os = "windows")]
-fn hide(window: &tauri::WebviewWindow) -> Result<(), String> {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
-    };
-
-    let handle = window.hwnd().map_err(|error| error.to_string())?;
     unsafe {
-        SetWindowPos(
-            HWND(handle.0), None, 0, 0, 0, 0,
-            SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
-        )
-    }.map_err(|error| error.to_string())
+        SetWindowPos(HWND(handle.0), Some(HWND_TOPMOST), x, y, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE)
+    }.map_err(|err| err.to_string())
 }
 
 #[cfg(not(target_os = "windows"))]
-fn hide(window: &tauri::WebviewWindow) -> Result<(), String> {
-    window.hide().map_err(|error| error.to_string())
+fn dock(_: &tauri::WebviewWindow, _: CalendarRect) -> Result<(), String> {
+    Err("桥接版角色窗需要 Windows。".into())
 }
