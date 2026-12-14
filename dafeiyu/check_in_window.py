@@ -4,11 +4,12 @@ from tkinter import ttk
 
 from .conversation import DialogueWindow, follow_turn, show_role
 from .lingchat import BridgeActionError, BridgeUnavailable
+from .mood import MoodPanel
 from .windows import window_rect
 
 
 class CheckInWindow(DialogueWindow):
-    def __init__(self, root, bridge, store, day, today, on_finish):
+    def __init__(self, root, bridge, store, day, today, on_finish, on_mood_change):
         super().__init__(root, bridge, f"{day:%Y 年 %m 月 %d 日}打卡")
         self.store = store
         self.day = day
@@ -16,6 +17,7 @@ class CheckInWindow(DialogueWindow):
         self.on_finish = on_finish
         self.finish_button = ttk.Button(self.controls, text="结束打卡", command=self.finish_check_in)
         self.finish_button.grid(row=0, column=2, padx=(6, 0))
+        self.mood_panel = MoodPanel(self.window, bridge, store, day, today, on_mood_change)
 
     def show(self, *, retry=True):
         record = self.store.get(self.day)
@@ -131,6 +133,7 @@ class CheckInWindow(DialogueWindow):
             self.status.set("已结束打卡")
         elif not is_today:
             self.status.set("这天的打卡尚未结束。")
+        self.mood_panel.render(record)
 
     def refresh(self):
         self.render(self.store.get(self.day))

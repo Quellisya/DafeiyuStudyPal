@@ -86,7 +86,7 @@ class CalendarWindow:
             grid.columnconfigure(column, weight=1, uniform="days")
             ttk.Label(grid, text=weekday, anchor="center").grid(row=0, column=column, sticky="ew")
         for index in range(42):
-            day = ttk.Button(grid, width=4)
+            day = ttk.Button(grid, width=6)
             day.grid(row=index // 7 + 1, column=index % 7, sticky="ew")
             self.days.append(day)
 
@@ -169,7 +169,8 @@ class CalendarWindow:
             self.render_month()
         if day not in self.check_in_windows:
             self.check_in_windows[day] = CheckInWindow(
-                self.root, self.bridge, self.check_ins, day, self.local_today, self.check_in_finished,
+                self.root, self.bridge, self.check_ins, day, self.local_today,
+                self.check_in_finished, self.render_month,
             )
             ttk.Button(
                 self.check_in_windows[day].window, text="大肥鱼的日记",
@@ -198,12 +199,15 @@ class CalendarWindow:
         weeks = calendar.Calendar().monthdayscalendar(self.month.year, self.month.month)
         numbers = [day for week in weeks for day in week]
         last_day = calendar.monthrange(self.month.year, self.month.month)[1]
-        unlocked = self.check_ins.days_between(self.month, self.month.replace(day=last_day))
+        last = self.month.replace(day=last_day)
+        unlocked = self.check_ins.days_between(self.month, last)
+        moods = self.check_ins.confirmed_moods(self.month, last)
         for index, cell in enumerate(self.days):
             number = numbers[index] if index < len(numbers) else 0
             day = self.month.replace(day=number) if number else None
             if day in unlocked:
-                cell.configure(text=str(number), command=lambda selected=day: self.open_check_in(selected))
+                label = f"{number}\n{moods[day]}/10" if day in moods else str(number)
+                cell.configure(text=label, command=lambda selected=day: self.open_check_in(selected))
                 cell.state(["!disabled"])
             else:
                 cell.configure(text="■" if number else "")

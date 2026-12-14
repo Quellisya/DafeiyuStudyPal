@@ -8,16 +8,31 @@ from .lingchat import BridgeActionError, BridgeUnavailable
 from .windows import window_rect
 
 
-def follow_turn(bridge, turn_id, on_update, *, prepare=None, **request):
+def follow_turn(bridge, turn_id, on_update, *, prepare=None, closed=None, **request):
     """Follow a turn on a worker, reporting each snapshot to the caller."""
     if prepare is not None:
         prepare()
     snapshot = bridge.start_turn(turn_id, **request)
     on_update(snapshot)
     while not snapshot.finished:
-        sleep(0.25)
+        if closed is None:
+            sleep(0.25)
+        elif closed.wait(0.25):
+            return
         snapshot = bridge.turn(turn_id)
         on_update(snapshot)
+
+
+def follow_background_turn(bridge, turn_id, on_update, closed, **request):
+    # The bridge runs one turn at a time, including an in-progress chat reply.
+    while not closed.is_set():
+        try:
+            follow_turn(bridge, turn_id, on_update, closed=closed, background=True, **request)
+            return
+        except BridgeActionError as error:
+            if error.code != "busy":
+                raise
+            closed.wait(0.25)
 
 
 def show_role(bridge, bounds):

@@ -4,7 +4,7 @@ from threading import Event, Thread
 import tkinter as tk
 from tkinter import ttk
 
-from .conversation import follow_turn
+from .conversation import follow_background_turn
 from .diary import WORK_STATUS, diary_instruction
 from .lingchat import BridgeActionError, BridgeUnavailable
 
@@ -140,15 +140,6 @@ def save_diary(bridge, store, day, request, closed, *, retry):
             raise BridgeActionError(snapshot.error or "大肥鱼未能写好日记，请重试。")
         store.complete(day, snapshot.turn_id, result)
 
-    # A check-in reply may still be playing when the player finishes the check-in.
-    while not closed.is_set():
-        try:
-            follow_turn(
-                bridge, request.turn_id, on_update,
-                instruction=request.instruction, background=True, retry=retry,
-            )
-            return
-        except BridgeActionError as error:
-            if error.code != "busy":
-                raise
-            closed.wait(0.25)
+    follow_background_turn(
+        bridge, request.turn_id, on_update, closed, instruction=request.instruction, retry=retry,
+    )
