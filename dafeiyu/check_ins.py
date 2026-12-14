@@ -46,6 +46,14 @@ class CheckIn:
         return None
 
 
+@dataclass(frozen=True)
+class CheckInMood:
+    suggestion: int | None = None
+    confirmed: int | None = None
+    decided: bool = False
+    request_id: str | None = None
+
+
 class CheckInStore:
     """Local check-in records keyed by Windows calendar date."""
 
@@ -68,6 +76,12 @@ class CheckInStore:
                     db.execute(
                         "CREATE TABLE IF NOT EXISTS check_ins "
                         "(day TEXT PRIMARY KEY, finished INTEGER NOT NULL, turns TEXT NOT NULL)"
+                    )
+                    db.execute(
+                        "CREATE TABLE IF NOT EXISTS check_in_moods "
+                        "(day TEXT PRIMARY KEY, suggestion INTEGER CHECK (suggestion BETWEEN 1 AND 10), "
+                        "confirmed INTEGER CHECK (confirmed BETWEEN 1 AND 10), "
+                        "decided INTEGER NOT NULL DEFAULT 0, request_id TEXT)"
                     )
                 elif db.execute(
                     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'check_ins'"
@@ -148,7 +162,69 @@ class CheckInStore:
             if record is None or record.finished:
                 return False
             self._save(db, replace(record, finished=True))
+            if record.answers:
+                db.execute(
+                    "INSERT INTO check_in_moods (day, request_id) VALUES (?, ?)",
+                    (day.isoformat(), f"mood-{uuid4().hex}"),
+                )
             return True
+
+    @staticmethod
+    def _has_moods(db):
+        return db is not None and db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'check_in_moods'"
+        ).fetchone() is not None
+
+    def get_mood(self, day):
+        with self._connection() as db:
+            if self._has_moods(db):
+                mood = db.execute(
+                    "SELECT suggestion, confirmed, decided, request_id FROM check_in_moods WHERE day = ?",
+                    (day.isoformat(),),
+                ).fetchone()
+                if mood is not None:
+                    return CheckInMood(mood[0], mood[1], bool(mood[2]), mood[3])
+            return CheckInMood()
+
+    def confirmed_moods(self, first, last):
+        with self._connection() as db:
+            if not self._has_moods(db):
+                return {}
+            return {
+                date.fromisoformat(day): score
+                for day, score in db.execute(
+                    "SELECT day, confirmed FROM check_in_moods WHERE day BETWEEN ? AND ? "
+                    "AND decided = 1 AND confirmed IS NOT NULL",
+                    (first.isoformat(), last.isoformat()),
+                )
+            }
+
+    def complete_mood_suggestion(self, day, request_id, score):
+        self._validate_mood_score(score)
+        with self._connection(write=True) as db:
+            db.execute(
+                "UPDATE check_in_moods SET suggestion = ?, request_id = NULL WHERE day = ? AND request_id = ?",
+                (score, day.isoformat(), request_id),
+            )
+
+    def confirm_mood(self, day, score):
+        self._validate_mood_score(score)
+        with self._connection(write=True) as db:
+            finished = db.execute(
+                "SELECT finished FROM check_ins WHERE day = ?", (day.isoformat(),),
+            ).fetchone()
+            if finished and finished[0]:
+                db.execute(
+                    "INSERT INTO check_in_moods (day, confirmed, decided) VALUES (?, ?, 1) "
+                    "ON CONFLICT (day) DO UPDATE SET confirmed = excluded.confirmed, decided = 1 "
+                    "WHERE check_in_moods.decided = 0",
+                    (day.isoformat(), score),
+                )
+
+    @staticmethod
+    def _validate_mood_score(score):
+        if score is not None and (type(score) is not int or not 1 <= score <= 10):
+            raise ValueError("Mood score must be an integer from 1 to 10")
 
     def save_snapshot(self, day, snapshot):
         with self._connection(write=True) as db:
