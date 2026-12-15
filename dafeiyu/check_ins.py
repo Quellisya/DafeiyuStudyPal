@@ -131,6 +131,10 @@ class CheckInStore:
             )
             return {date.fromisoformat(day) for (day,) in records}
 
+    def days_checked_in(self):
+        with self._connection() as db:
+            return db.execute("SELECT COUNT(*) FROM check_ins").fetchone()[0] if db is not None else 0
+
     def _save(self, db, record):
         db.execute(
             "INSERT INTO check_ins (day, finished, turns) VALUES (?, ?, ?) "

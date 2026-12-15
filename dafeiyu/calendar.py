@@ -13,6 +13,8 @@ from .diary import DiaryStore
 from .diary_window import DiaryWindow
 from .free_chat import FreeChatStore
 from .lingchat import BridgeActionError, BridgeUnavailable
+from .stickers import StickerPack, choose_archive, gif_frames
+from .theme import Meadow, apply_theme
 from .windows import window_rect
 from .work_source_settings import WorkSourceSettings
 from .work_sources import WorkSources
@@ -21,13 +23,14 @@ from .work_sources import WorkSources
 class CalendarWindow:
     """The floating calendar and its LingChat controls."""
 
-    def __init__(self, root, bridge, *, work_source_config=None, check_in_path=None, today=date.today):
+    def __init__(self, root, bridge, *, work_source_config=None, check_in_path=None, sticker_folder=None, today=date.today):
         self.root = root
         self.bridge = bridge
         self.work_sources = WorkSources(work_source_config)
         self.work_source_settings = None
         self.local_today = today
         self.check_ins = CheckInStore(check_in_path)
+        self.sticker_pack = root.sticker_pack = StickerPack(sticker_folder)
         self.check_in_windows = {}
         self.diaries = DiaryStore(self.check_ins.path)
         self.diary_windows = {}
@@ -39,6 +42,7 @@ class CalendarWindow:
         self.connection_text = tk.StringVar(root, "正在查找 LingChat 桥接版…")
         self.action_text = tk.StringVar(root)
         self.month_text = tk.StringVar(root)
+        self.affection = tk.StringVar(root)
         self.results = Queue()
         self.timers = {}
         self.pending_action = None
@@ -50,6 +54,7 @@ class CalendarWindow:
         root.title("大肥鱼也要去学习？")
         root.attributes("-topmost", True)
         root.resizable(False, False)
+        apply_theme(root)
         self.build()
         self.render_month()
         root.bind("<Configure>", self.schedule_dock)
@@ -70,11 +75,13 @@ class CalendarWindow:
     def build(self):
         body = ttk.Frame(self.root, padding=12)
         body.grid(sticky="nsew")
+        self.meadow = Meadow(body)
+        self.meadow.grid(sticky="ew", pady=(0, 10))
         header = ttk.Frame(body)
         header.grid(sticky="ew", pady=(0, 8))
         header.columnconfigure(1, weight=1)
         ttk.Button(header, text="‹", width=3, command=lambda: self.move_month(-1)).grid(row=0, column=0)
-        ttk.Label(header, textvariable=self.month_text, anchor="center").grid(row=0, column=1, sticky="ew")
+        ttk.Label(header, textvariable=self.month_text, anchor="center", style="Heading.TLabel").grid(row=0, column=1, sticky="ew")
         self.next_month_button = ttk.Button(header, text="›", width=3, command=lambda: self.move_month(1))
         self.next_month_button.grid(row=0, column=2)
         ttk.Button(header, text="今天", width=5, command=self.show_today).grid(row=0, column=3, padx=(5, 0))
@@ -84,26 +91,43 @@ class CalendarWindow:
         self.days = []
         for column, weekday in enumerate("一二三四五六日"):
             grid.columnconfigure(column, weight=1, uniform="days")
-            ttk.Label(grid, text=weekday, anchor="center").grid(row=0, column=column, sticky="ew")
+            ttk.Label(grid, text=weekday, anchor="center", style="Small.TLabel").grid(row=0, column=column, sticky="ew", pady=(0, 4))
         for index in range(42):
-            day = ttk.Button(grid, width=6)
-            day.grid(row=index // 7 + 1, column=index % 7, sticky="ew")
+            row = index // 7 + 1
+            grid.rowconfigure(row, minsize=37)
+            day = ttk.Button(grid, width=5, style="Day.TButton")
+            day.grid(row=row, column=index % 7, sticky="nsew", padx=2, pady=2)
             self.days.append(day)
 
         ttk.Separator(body).grid(sticky="ew", pady=8)
-        ttk.Label(body, textvariable=self.connection_text, wraplength=310).grid(sticky="w")
+        primary = ttk.Frame(body)
+        primary.grid(sticky="ew")
+        self.check_in_button = ttk.Button(primary, text="今日打卡", command=self.open_today_check_in, style="Action.TButton")
+        self.check_in_button.pack(side="left")
+        self.chat_button = ttk.Button(primary, text="自由聊天", command=self.open_conversation)
+        self.chat_button.pack(side="left", padx=(7, 0))
+        ttk.Label(primary, textvariable=self.affection, style="Small.TLabel").pack(side="right")
         actions = ttk.Frame(body)
         actions.grid(sticky="ew", pady=(7, 0))
         self.character_button = ttk.Button(actions, text="连接并显示大肥鱼", command=self.toggle_character)
         self.character_button.pack(side="left")
         self.settings_button = ttk.Button(actions, text="LingChat 设置", command=self.open_settings)
         self.settings_button.pack(side="left", padx=(6, 0))
-        ttk.Button(body, text="工作来源设置", command=self.open_work_source_settings).grid(sticky="w", pady=(6, 0))
-        ttk.Label(body, textvariable=self.action_text, wraplength=310).grid(sticky="w", pady=(5, 0))
-        self.check_in_button = ttk.Button(body, text="今日打卡", command=self.open_today_check_in)
-        self.check_in_button.grid(sticky="w", pady=(4, 0))
-        self.chat_button = ttk.Button(body, text="自由聊天", command=self.open_conversation)
-        self.chat_button.grid(sticky="w", pady=(4, 0))
+        options = ttk.Frame(body)
+        options.grid(sticky="ew", pady=(6, 0))
+        ttk.Button(options, text="工作来源设置", command=self.open_work_source_settings).pack(side="left")
+        ttk.Button(options, text="导入表情包", command=self.import_stickers).pack(side="left", padx=(6, 0))
+        ttk.Label(body, textvariable=self.connection_text, wraplength=385, style="Small.TLabel").grid(sticky="w", pady=(6, 0))
+        ttk.Label(body, textvariable=self.action_text, wraplength=385).grid(sticky="w")
+
+    def import_stickers(self):
+        if choose_archive(self.root, self.sticker_pack, self.action_text):
+            if self.conversation is not None:
+                self.conversation.rendered_messages = None
+                self.conversation.render()
+            for check_in in self.check_in_windows.values():
+                check_in.rendered_messages = None
+                check_in.refresh()
 
     def is_today_unlocked(self):
         return self.check_ins.get(self.local_today()) is not None
@@ -167,6 +191,9 @@ class CalendarWindow:
                 return
             self.check_ins.start(day, self.check_in_greeting(day))
             self.render_month()
+            sticker = self.sticker_pack.catalog().get("开心")
+            frames = gif_frames(self.root, sticker, size=78) if sticker else []
+            self.meadow.popup("大肥鱼好感度 +1", frames)
         if day not in self.check_in_windows:
             self.check_in_windows[day] = CheckInWindow(
                 self.root, self.bridge, self.check_ins, day, self.local_today,
@@ -196,6 +223,7 @@ class CalendarWindow:
 
     def render_month(self):
         self.month_text.set(f"{self.month:%Y 年 %m 月}")
+        self.affection.set(f"♡ 好感度 {self.check_ins.days_checked_in()}")
         weeks = calendar.Calendar().monthdayscalendar(self.month.year, self.month.month)
         numbers = [day for week in weeks for day in week]
         last_day = calendar.monthrange(self.month.year, self.month.month)[1]
@@ -205,6 +233,7 @@ class CalendarWindow:
         for index, cell in enumerate(self.days):
             number = numbers[index] if index < len(numbers) else 0
             day = self.month.replace(day=number) if number else None
+            cell.configure(style="Today.TButton" if day == self.today else "Day.TButton")
             if day in unlocked:
                 label = f"{number}\n{moods[day]}/10" if day in moods else str(number)
                 cell.configure(text=label, command=lambda selected=day: self.open_check_in(selected))

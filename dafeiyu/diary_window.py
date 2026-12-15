@@ -165,7 +165,7 @@ def save_diary(bridge, store, work_sources, check_in, closed):
                         # recovered, but only source-free inputs can be resent.
                         can_send = request.work_status == "not_configured"
                     else:
-                        can_send = set(request.work_grants).issubset(authorization.active.values())
+                        can_send = set(request.work_grants) == set(authorization.active.values())
                     if not can_send:
                         request = stage(authorization, request.turn_id)
                         if request.text is not None:

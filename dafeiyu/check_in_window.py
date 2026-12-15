@@ -124,25 +124,14 @@ class CheckInWindow(DialogueWindow):
             self.render(record)
 
     def render(self, record):
-        messages = []
-        for turn in record.turns:
-            if turn.text is not None:
-                messages.append(f"你  {turn.text}")
-            for line in turn.lines:
-                messages.append(f"大肥鱼  [{line.emotion}] {line.text}")
-        rendered = "\n\n".join(messages)
-        if rendered != self.transcript.get("1.0", "end-1c"):
-            self.transcript.configure(state="normal")
-            self.transcript.delete("1.0", "end")
-            self.transcript.insert("1.0", rendered)
-            self.transcript.configure(state="disabled")
-            self.transcript.see("end")
+        self.render_transcript(record.turns)
         is_today = self.day == self.today()
         active = is_today and not record.finished
         self.finish_button.state(["!disabled" if active else "disabled"])
         self.send_button.state(["!disabled" if active and not self.sending else "disabled"])
         self.send_button.configure(text="重试" if record.pending and not self.sending else "发送")
         self.entry.state(["!disabled" if active and record.pending is None else "disabled"])
+        self.sticker_button.state(["!disabled" if active and record.pending is None else "disabled"])
         if record.finished:
             self.status.set("已结束打卡")
         elif not is_today:

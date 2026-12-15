@@ -1,14 +1,16 @@
 from pathlib import Path
+from queue import Empty, Queue
 import sqlite3
+from threading import Thread
 import tkinter as tk
 from tkinter import filedialog, ttk
 
-from .work_sources import summarize
+from .work_sources import CLAUDE_PROJECTS, claude_summary, summarize
 
 
 _SOURCE_STATUS = {
     "work_found": "有当天工作", "no_work": "无当天记录",
-    "unavailable": "暂时不可用", "outside_project": "不在当前项目",
+    "unavailable": "暂时不可用", "outside_project": "不在当前项目", "claude_auto": "自动汇总 Claude 对话",
 }
 
 
@@ -23,12 +25,15 @@ class WorkSourceSettings(tk.Toplevel):
         self.status = tk.StringVar(self)
         self.summary = tk.StringVar(self)
         self.source_notice = tk.StringVar(self)
+        self.claude_notice = tk.StringVar(self)
         self.sources = []
         self.title("工作来源设置")
         self.transient(parent)
         self.bind("<Escape>", lambda _event: self.destroy())
         self.build()
         self.refresh()
+        if CLAUDE_PROJECTS in self.sources:
+            self.preview_claude()
         self.path.trace_add("write", self.path_changed)
 
     def build(self):
@@ -39,6 +44,16 @@ class WorkSourceSettings(tk.Toplevel):
         frame.columnconfigure(0, weight=1)
         project_controls = ttk.Frame(frame)
         project_controls.grid(row=0, columnspan=2, sticky="ew")
+        ttk.Label(project_controls, text="Claude 每日工作", style="Heading.TLabel").pack(anchor="w")
+        ttk.Label(project_controls, text=str(CLAUDE_PROJECTS), wraplength=420).pack(anchor="w", pady=(2, 5))
+        auto_controls = ttk.Frame(project_controls)
+        auto_controls.pack(anchor="w")
+        self.claude_button = ttk.Button(auto_controls, text="预览今日摘要", command=self.preview_claude)
+        self.claude_button.pack(side="left")
+        self.enable_claude_button = ttk.Button(auto_controls, text="启用自动汇总", command=self.enable_claude)
+        self.enable_claude_button.pack(side="left", padx=(6, 0))
+        ttk.Label(project_controls, textvariable=self.claude_notice, wraplength=425).pack(anchor="w", pady=(4, 8))
+        ttk.Separator(project_controls).pack(fill="x", pady=(0, 8))
         ttk.Button(project_controls, text="选择 Claude 项目…", command=self.choose_project).pack(anchor="w")
         ttk.Label(project_controls, textvariable=self.project, wraplength=420).pack(anchor="w", pady=(4, 8))
         ttk.Label(project_controls, text="项目中的工作日志或任务文件").pack(anchor="w")
@@ -80,6 +95,36 @@ class WorkSourceSettings(tk.Toplevel):
         self.source_list.bind("<<ListboxSelect>>", self.source_selected)
         ttk.Label(frame, textvariable=self.source_notice, wraplength=420).grid(row=14, columnspan=2, sticky="w")
         entry.focus_set()
+
+    def preview_claude(self):
+        results = Queue()
+        day = self.local_date()
+        self.claude_button.state(["disabled"])
+        self.claude_notice.set("正在读取今天的 Claude 对话…")
+        Thread(target=lambda: results.put(claude_summary(day)), daemon=True).start()
+
+        def poll():
+            try:
+                result = results.get_nowait()
+            except Empty:
+                self.after(75, poll)
+                return
+            self.claude_button.state(["!disabled"])
+            self.claude_notice.set(result.summary or (
+                "这一天还没有 Claude 工作记录。" if result.status == "no_work" else "Claude 对话目录暂时不可用。"
+            ))
+
+        self.after(75, poll)
+
+    def enable_claude(self):
+        try:
+            self.work_sources.authorize_claude()
+        except (OSError, ValueError, sqlite3.Error, RuntimeError):
+            self.claude_notice.set("无法启用。请确认 Claude 对话目录及工作来源设置可读取。")
+            return
+        self.refresh()
+        if not self.claude_button.instate(["disabled"]):
+            self.preview_claude()
 
     def choose(self):
         path = filedialog.askopenfilename(
@@ -172,6 +217,9 @@ class WorkSourceSettings(tk.Toplevel):
         for source, status in statuses:
             self.sources.append(source)
             self.source_list.insert("end", f"{_SOURCE_STATUS[status]}  |  {source}")
+        enabled = CLAUDE_PROJECTS in self.sources
+        self.enable_claude_button.configure(text="自动汇总已启用" if enabled else "启用自动汇总")
+        self.enable_claude_button.state(["disabled" if enabled else "!disabled"])
         self.source_notice.set("" if statuses else "尚未授权工作来源。")
 
     def source_selected(self, _event=None):

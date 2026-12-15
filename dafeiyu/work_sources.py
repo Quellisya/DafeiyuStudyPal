@@ -9,6 +9,8 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
+from .claude_history import CLAUDE_PROJECTS, collect_activity
+
 
 _SOURCE_FORMATS = {".md", ".txt", ".log", ".json", ".jsonl"}
 _MAX_SOURCE_BYTES = 2 * 1024 * 1024
@@ -51,7 +53,7 @@ class WorkAuthorization:
     def active(self):
         return {
             path: grant for path, grant in self.grants.items()
-            if self.project is None or path.is_relative_to(self.project)
+            if path == CLAUDE_PROJECTS or self.project is None or path.is_relative_to(self.project)
         }
 
     def day_summary(self, day):
@@ -63,11 +65,19 @@ class WorkAuthorization:
         entries = []
         unavailable = 0
         for source in sources:
+            if source == CLAUDE_PROJECTS:
+                history = claude_summary(day)
+                if history.summary:
+                    entries.append(WorkEntry(history.summary, history.summary))
+                unavailable += history.status == "unavailable"
+                continue
             day_entries = _read_approved(source, day)
             if day_entries is None:
                 unavailable += 1
             else:
                 entries.extend(day_entries)
+        if len(sources) == 1 and CLAUDE_PROJECTS in sources:
+            return history
         return summarize(entries, unavailable)
 
 
@@ -140,8 +150,16 @@ class WorkSources:
             self._check_project(source, settings.project)
             _check_source(source)
             if source not in settings.grants:
-                project = source.parent if not settings.grants and settings.project is None else settings.project
+                project = source.parent if settings.grants.keys() <= {CLAUDE_PROJECTS} and settings.project is None else settings.project
                 self._save(WorkAuthorization(project, {**settings.grants, source: uuid4().hex}))
+
+    def authorize_claude(self):
+        if CLAUDE_PROJECTS.resolve(strict=True) != CLAUDE_PROJECTS or not CLAUDE_PROJECTS.is_dir():
+            raise OSError("找不到 Claude 对话目录。")
+        with self.locked():
+            settings = self._settings()
+            if CLAUDE_PROJECTS not in settings.grants:
+                self._save(replace(settings, grants={**settings.grants, CLAUDE_PROJECTS: uuid4().hex}))
 
     def revoke(self, source):
         with self.locked():
@@ -155,6 +173,9 @@ class WorkSources:
             settings = self._settings()
             active = settings.active
             for source in settings.grants:
+                if source == CLAUDE_PROJECTS:
+                    yield source, "claude_auto" if source.is_dir() else "unavailable"
+                    continue
                 if source not in active:
                     yield source, "outside_project"
                     continue
@@ -186,6 +207,23 @@ class WorkSources:
 
 def _absolute_path(value):
     return isinstance(value, str) and Path(value).is_absolute()
+
+
+def claude_summary(day):
+    try:
+        if CLAUDE_PROJECTS.resolve(strict=True) != CLAUDE_PROJECTS:
+            return WorkDaySummary("unavailable")
+        sessions, tools, unreadable = collect_activity(CLAUDE_PROJECTS, day)
+    except (OSError, RuntimeError):
+        return WorkDaySummary("unavailable")
+    if not sessions:
+        return WorkDaySummary("unavailable" if unreadable else "no_work")
+    summary = f"Claude 当天有 {sessions} 个活跃会话。"
+    if tools:
+        summary += "操作包括" + "、".join(f"{topic} {count} 次" for topic, count in tools.most_common()) + "。"
+    if unreadable:
+        summary += f"另有 {unreadable} 处记录暂时无法读取。"
+    return WorkDaySummary("work_found", summary)
 
 
 def _check_source(source):

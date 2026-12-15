@@ -26,9 +26,13 @@ python -m dafeiyu --lingchat 'C:\DafeiyuBridge\ling_chat.exe'
 
 ## 工作来源
 
-在日历中打开「工作来源设置」，先选择 Claude 项目目录，再逐个选择目录内的日志或任务文件。预览当天条目和日记摘要后可授权该文件，也可以刷新当天状态或撤销授权。日记使用当前项目中已授权文件的摘要。设置可在 LingChat 离线时完成。
+在日历中打开「工作来源设置」，点击「预览今日摘要」可检查 Claude 的识别结果，点击「启用自动汇总」后，每次生成日记都会重新检查 `~/.claude/projects/` 下各项目的 `.jsonl`。摘要按 Windows 本地日期统计会话、编辑、测试等活动。发给 LingChat 的内容只包含统计摘要，聊天原文、文件路径和命令留在本机。已写好的日记保留当时的内容。
 
-支持 UTF-8 文件，单个文件最大 2 MiB。Markdown、TXT 和 LOG 日志请在条目或章节开头写上 `YYYY-MM-DD`，例如 `## 2026-12-14`。JSON 和 JSONL 任务使用 `title` 或 `subject` 作为标题，并用 `date` 或 ISO 格式的时间戳（如 `updatedAt`）标明日期。带时区的时间戳按 Windows 本地日期归类。未注明日期的任务不会进入当天摘要。
+也可以额外选择项目中的工作日志或任务文件，预览后逐个授权。手动来源支持最大 2 MiB 的 UTF-8 文件。Markdown、TXT 和 LOG 使用 `YYYY-MM-DD` 标记日期。JSON 和 JSONL 任务使用 `title` 或 `subject`，以及 `date` 或 ISO 格式的时间戳（如 `updatedAt`）。可在已授权列表中撤销任何来源。
+
+## 大肥鱼表情包
+
+从 [ai-biaoqingbao](https://github.com/diwer/ai-biaoqingbao/blob/master/downloads/dafeiyu-240.zip) 下载 `dafeiyu-240.zip`，在日历点击「导入表情包」。每日首次打卡时，日历会弹出动态表情并增加 1 点好感度。打卡和自由聊天都可以从「表情包」挑选后发送，大肥鱼也会根据 LingChat 返回的角色情绪发出对应表情。
 
 ## 运行测试
 
