@@ -1,6 +1,6 @@
 # LingChat Windows 桥接版
 
-桥接版使用 [LingChat 0.5.2](https://github.com/SlimeBoyOwO/LingChat/tree/848fd3448c20ca32e0436a498d20e85f63393e7f) 的原生透明桌宠窗、DeepSeek 角色及 LingChat 自己的大模型和语音设置页面。角色资源与语音由独立 LingChat 构建提供。本目录的 LingChat 补丁和覆盖文件依照 [上游 AGPL-3.0 许可证](https://github.com/SlimeBoyOwO/LingChat/blob/848fd3448c20ca32e0436a498d20e85f63393e7f/LICENSE) 提供。
+桥接版基于 [LingChat 官方标签 `v0.5.2`](https://github.com/SlimeBoyOwO/LingChat/releases/tag/v0.5.2)，对应提交 `848fd3448c20ca32e0436a498d20e85f63393e7f`。桥接版使用原生透明桌宠窗、DeepSeek 角色及 LingChat 自己的大模型和语音设置页面。角色资源与语音由独立 LingChat 构建提供。本目录的 LingChat 补丁和覆盖文件依照 [上游 AGPL-3.0 许可证](https://github.com/SlimeBoyOwO/LingChat/blob/848fd3448c20ca32e0436a498d20e85f63393e7f/LICENSE) 提供。
 
 ## 构建
 

@@ -2,6 +2,8 @@
 
 这是一个 Windows 置顶日历。大肥鱼的透明角色窗由独立的 LingChat 桥接版提供，并停靠在日历旁。
 
+上游项目：[LingChat 官方仓库](https://github.com/SlimeBoyOwO/LingChat) · 桥接基于[官方标签 `v0.5.2`](https://github.com/SlimeBoyOwO/LingChat/releases/tag/v0.5.2)
+
 ## 运行日历
 
 需要带 Tkinter 的 Python 3.10 或更新版本。在本仓库运行以下命令。
