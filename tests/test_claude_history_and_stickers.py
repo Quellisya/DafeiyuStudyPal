@@ -1,5 +1,6 @@
 from base64 import b64decode
 from datetime import date
+import gc
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -66,6 +67,7 @@ class CompanionFeaturesTest(unittest.TestCase):
                 self.assertEqual(settings.day_summary(DAY).status, "not_configured")
 
     def test_imported_sticker_displays_on_first_check_in_and_draft(self):
+        self.addCleanup(gc.collect)
         with TemporaryDirectory() as temporary:
             base = Path(temporary)
             zipped = base / "pack.zip"

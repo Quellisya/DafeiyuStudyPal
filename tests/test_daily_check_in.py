@@ -286,6 +286,7 @@ class DailyCheckInTest(unittest.TestCase):
     def test_failed_local_save_allows_the_same_answer_to_be_recovered(self):
         check_in = self.start_check_in()
         self.wait_for(lambda: "今天学了什么？" in self.transcript(check_in))
+        self.wait_for(lambda: check_in.entry.instate(["!disabled"]))
         self.bridge.hold_next_reply = True
         check_in.entry.insert(0, "把论文提纲写完了")
         check_in.send_button.invoke()
